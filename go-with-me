@@ -497,9 +497,12 @@ start_detached() {  # start_detached <name> <program…>: start a saved session 
 }
 cmd_spawn() {  # gwm spawn <name> --on <machine> [--engine e] [--account a] [--folder f] [--prompt "first task"]
   local n="" h="" e="claude" a="default" f="~" prompt=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;;
-    --prompt) prompt="$2"; shift 2;; *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --on|--engine|--account|--folder|--prompt) [ $# -ge 2 ] || die "spawn: $1 needs a value";; esac
+    case "$1" in
+      --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;;
+      --prompt) prompt="$2"; shift 2;; *) n="$1"; shift;; esac
+  done
   [ -n "$n" ] && [ -n "$h" ] || die "usage: gwm spawn <name> --on <machine> [--engine claude] [--account a] [--folder f] [--prompt \"task\"]"
   [[ "$e" =~ ^[A-Za-z0-9._-]+$ ]] || die "engine must be a program name like claude, opencode, kimi or shell"
   [ "$e" = claude ] || a="-"
@@ -833,7 +836,13 @@ cmd_pull() { parse_on "$@"; local m="${ARGS[0]:-}"; [ -n "$m" ] || die "usage: g
   esac; }
 cmd_opencode_setup() {
   parse_on "$@"; local model="" i=0
-  while [ $i -lt ${#ARGS[@]} ]; do [ "${ARGS[$i]}" = --model ] && model="${ARGS[$((i+1))]}"; i=$((i+1)); done
+  while [ $i -lt ${#ARGS[@]} ]; do
+    if [ "${ARGS[$i]}" = --model ]; then
+      [ $((i + 1)) -lt ${#ARGS[@]} ] || die "opencode-setup: --model needs a model name"
+      model="${ARGS[$((i+1))]}"
+    fi
+    i=$((i+1))
+  done
   [ -z "$model" ] || [[ "$model" =~ $MODEL_RE ]] || die "model name: letters, digits and . _ : / @ - only"
   run_script "$ON" "
 f=\$HOME/.config/opencode/opencode.json; mkdir -p \$(dirname \$f); [ -f \$f ] && cp \$f \$f.bak

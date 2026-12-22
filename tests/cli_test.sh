@@ -214,6 +214,18 @@ test_demo_reuses_and_cleans_its_config_directory() {
   rm -rf "$td"
 }
 
+test_missing_flag_values_report_clear_errors() {
+  setup
+  local out rc
+  out="$(gwm opencode-setup --model 2>&1)"; rc=$?
+  case "$rc:$out" in *"opencode-setup: --model needs a model name"*) pass "opencode-setup --model without a value gives a clear error" ;; *) fail "opencode-setup --model missing value (rc=$rc, out=$out)" ;; esac
+  for flag in --on --engine --account --folder --prompt; do
+    out="$(gwm spawn site --on me "$flag" 2>&1)"; rc=$?
+    case "$rc:$out" in *"spawn: $flag needs a value"*) pass "spawn $flag without a value gives a clear error" ;; *) fail "spawn $flag missing value (rc=$rc, out=$out)" ;; esac
+  done
+  teardown
+}
+
 test_on_flag_without_value_reports_a_clear_error() {
   setup
   local out rc
