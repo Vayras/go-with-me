@@ -144,10 +144,11 @@ impl Terminal {
                 TermEvent::ResetTitle => self.title = None,
                 TermEvent::PtyWrite(s) => self.write(s),
                 TermEvent::ClipboardStore(_, s) => out.copy = Some(s),
-                TermEvent::ClipboardLoad(_, f) => {
-                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-                    self.write(f(&text));
-                }
+                // OSC 52 clipboard read is deliberately unanswered: any program in a tab
+                // (an agent on a remote machine, a file it printed) could otherwise pull the
+                // local Mac clipboard into the session without consent. Writing *to* the
+                // clipboard (ClipboardStore) stays supported.
+                TermEvent::ClipboardLoad(_, _) => {}
                 TermEvent::ColorRequest(i, f) => {
                     let c = self.palette_color(i);
                     self.write(f(Rgb { r: c.r(), g: c.g(), b: c.b() }));
