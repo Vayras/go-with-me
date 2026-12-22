@@ -746,6 +746,7 @@ for d in $HOME/.config/go-with-me/accounts/*/; do [ -d "$d" ] && printf "%-12s %
 }
 cmd_login() {
   local a; parse_on "$@"; a="${ARGS[0]:-}"; [ -n "$a" ] || die "usage: gwm login <account> [--on host]"
+  [[ "$a" =~ $NAME_RE ]] || die "account: letters, digits, _ . - only"
   if [ "$a" = default ]; then run_tty "$ON" "claude auth login"
   else run_tty "$ON" "mkdir -p $ACCT_DIR/$a && CLAUDE_CONFIG_DIR=$ACCT_DIR/$a claude auth login"; fi
 }

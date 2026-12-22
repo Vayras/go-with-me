@@ -46,6 +46,13 @@ test_history_rejects_injected_arguments() {
   teardown
 }
 
+test_login_rejects_injected_account() {
+  setup
+  local marker="$TD/PWNED_LOGIN"
+  expect_refused "login rejects an injected account name" "$marker" login "work; touch '$marker'"
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
