@@ -3,7 +3,7 @@
 # every test runs against a throwaway GWM_CONFIG where "me" is this machine.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/go-with-me"
+BIN="${GWM_TEST_BIN:-$ROOT/go-with-me}"   # override to run the suite against another build, e.g. a main checkout
 PASS=0
 FAIL=0
 
@@ -22,61 +22,86 @@ teardown() { rm -rf "$TD"; }
 gwm() { GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" "$@" </dev/null; }
 
 # Run a command that must be refused before anything reaches the shell.
-expect_refused() {  # expect_refused <label> <marker> <gwm args...>
-  local label="$1" marker="$2" out rc
-  shift 2
+# The marker is removed first so a marker left by an earlier assertion can't hide a failure.
+expect_refused() {  # expect_refused <label> <marker> <expected error substring ("" = any)> <gwm args...>
+  local label="$1" marker="$2" want="$3" out rc
+  shift 3
+  rm -f "$marker"
   out="$(gwm "$@" 2>&1)"
   rc=$?
-  if [ "$rc" -ne 0 ] && [ ! -e "$marker" ]; then pass "$label"; else fail "$label (rc=$rc, out=$out)"; fi
+  if [ "$rc" -eq 0 ] || [ -e "$marker" ]; then fail "$label (rc=$rc, marker=$([ -e "$marker" ] && echo present || echo absent), out=$out)"; return; fi
+  if [ -n "$want" ] && [[ "$out" != *"$want"* ]]; then fail "$label (expected '$want' in error, got: $out)"; return; fi
+  pass "$label"
 }
 
 test_peek_rejects_injected_line_count() {
   setup
   local marker="$TD/PWNED_PEEK"
-  expect_refused "peek rejects an injected line count" "$marker" peek site "1; touch '$marker'; echo 2"
+  expect_refused "peek rejects an injected line count" "$marker" "lines must be a non-negative number" peek site "1; touch '$marker'; echo 2"
   teardown
 }
 
 test_history_rejects_injected_arguments() {
   setup
-  local marker="$TD/PWNED_HISTORY"
-  expect_refused "history rejects an injected line count" "$marker" history site "1'; touch '$marker'; echo '"
-  expect_refused "history --all rejects an injected line count" "$marker" history --all "1'; touch '$marker'; echo '"
-  expect_refused "history rejects an unsafe session name" "$marker" history "x'; touch '$marker'; echo '"
+  local marker="$TD/PWNED_HISTORY" home="$TD/home"
+  expect_refused "history rejects an injected line count" "$marker" "lines must be a non-negative number" history site "1'; touch '$marker'; echo '"
+  expect_refused "history --all rejects an injected line count" "$marker" "lines must be a non-negative number" history --all "1'; touch '$marker'; echo '"
+
+  # A hostile session name: give it an archive record so the old code would reach history_run,
+  # and assert the name is refused before anything runs (the marker must stay absent).
+  mkdir -p "$home/.config/go-with-me/archive"
+  cat > "$home/.config/go-with-me/archive/x-20260101-000000.json" <<EOF
+{"name":"x'; touch '$marker'; echo '","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"abc","transcript":"/tmp/none.jsonl"}
+EOF
+  local out rc; rm -f "$marker"
+  out="$(cd "$TD" && HOME="$home" GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" history "x'; touch '$marker'; echo '" 5 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$marker" ] && [[ "$out" == *"unknown session"* ]]; then pass "history rejects an unsafe session name"
+  else fail "history unsafe session name (rc=$rc, marker=$([ -e "$marker" ] && echo present || echo absent), out=$out)"; fi
   teardown
 }
 
 test_login_rejects_injected_account() {
   setup
   local marker="$TD/PWNED_LOGIN"
-  expect_refused "login rejects an injected account name" "$marker" login "work; touch '$marker'"
+  expect_refused "login rejects an injected account name" "$marker" "account:" login "work; touch '$marker'"
   teardown
 }
 
 test_model_commands_reject_injected_names() {
   setup
   local marker="$TD/PWNED_MODEL"
-  expect_refused "pull rejects an injected Hugging Face model" "$marker" pull "org/model'; touch '$marker'; echo '"
-  expect_refused "pull rejects an injected Ollama model" "$marker" pull "qwen; touch '$marker'"
-  expect_refused "opencode-setup rejects an injected model" "$marker" opencode-setup --model "x'; touch '$marker'; echo '"
+  expect_refused "pull rejects an injected Hugging Face model" "$marker" "model name:" pull "org/model'; touch '$marker'; echo '"
+  expect_refused "opencode-setup rejects an injected model" "$marker" "model name:" opencode-setup --model "x'; touch '$marker'; echo '"
+
+  # The Ollama branch is only taken for names without "/", so keep the payload and marker
+  # relative to the throwaway config dir — that way the old code really runs the payload there.
+  local out rc; rm -f "$TD/PWNED_OLLAMA"
+  out="$(cd "$TD" && GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" pull "qwen; touch PWNED_OLLAMA" 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$TD/PWNED_OLLAMA" ] && [[ "$out" == *"model name:"* ]]; then pass "pull rejects an injected Ollama model"
+  else fail "pull rejects an injected Ollama model (rc=$rc, marker=$([ -e "$TD/PWNED_OLLAMA" ] && echo present || echo absent), out=$out)"; fi
   teardown
 }
 
 test_vm_create_rejects_bad_numeric_flags() {
   setup
-  local marker="$TD/PWNED_VM" out rc
-  expect_refused "vm create rejects an injected --cpus" "$marker" vm create box --cpus "4; touch '$marker'"
-  expect_refused "vm create rejects an injected --memory" "$marker" vm create box --memory "8; touch '$marker'"
-  expect_refused "vm create rejects a zero --disk" "$marker" vm create box --disk 0
-  out="$(gwm vm create box --cpus 2>&1)"; rc=$?
-  case "$rc:$out" in *"vm create: --cpus needs a number"*) pass "vm create reports a missing flag value" ;; *) fail "vm create missing value (rc=$rc, out=$out)" ;; esac
+  local marker="$TD/PWNED_VM"
+  # Older code checks `has_cmd limactl` before parsing the flags; a fake limactl (exported bash
+  # function, so it also wins over a real Homebrew limactl) makes sure the assertions exercise
+  # the argument handling instead of passing because lima is not installed.
+  limactl() { echo "fake limactl $*"; }
+  export -f limactl
+  expect_refused "vm create rejects an injected --cpus" "$marker" "vm create: --cpus must be a positive whole number" vm create box --cpus "4; touch '$marker'"
+  expect_refused "vm create rejects an injected --memory" "$marker" "vm create: --memory must be a positive whole number" vm create box --memory "8; touch '$marker'"
+  expect_refused "vm create rejects a zero --disk" "$marker" "vm create: --disk must be a positive whole number" vm create box --disk 0
+  expect_refused "vm create reports a missing flag value" "$marker" "vm create: --cpus needs a number" vm create box --cpus
+  unset -f limactl
   teardown
 }
 
 test_spawn_rejects_bad_engine_for_existing_session() {
   setup
   local marker="$TD/PWNED_SPAWN"
-  expect_refused "spawn rejects an injected engine on an existing session" "$marker" spawn site --on me --engine "x'; touch '$marker'; echo '"
+  expect_refused "spawn rejects an injected engine on an existing session" "$marker" "engine must be a program name" spawn site --on me --engine "x'; touch '$marker'; echo '"
   teardown
 }
 
@@ -110,16 +135,20 @@ EOF
 
 test_sync_push_matches_session_name_exactly() {
   local td home; td="$(mktemp -d)"; home="$td/home"
-  mkdir -p "$home/.local/bin" "$home/.config/go-with-me" "$td/cfg"
+  mkdir -p "$home/.config/go-with-me" "$td/cfg"
   printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
   # "api.v2" contains a regex dot; an earlier "apiXv2" row must not be picked up in its place.
   printf 'apiXv2 | other | claude | default | ~\napi.v2 | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
   echo me > "$td/cfg/self"
   printf 'site | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
-  # Fake ssh: run the piped remote script in a login shell against the temp HOME.
-  printf '#!/bin/sh\nexec "$SHELL" -l -s\n' > "$home/.local/bin/ssh"; chmod +x "$home/.local/bin/ssh"
+  # Fake ssh as an exported bash function: gwm prepends Homebrew to PATH, so a fake script in a
+  # temp bin dir would be shadowed by a real /opt/homebrew/bin/ssh. It runs the piped remote
+  # script in a login shell against the temp HOME.
+  ssh() { exec "$SHELL" -l -s; }
+  export -f ssh
   local out rc remote="$home/.config/go-with-me/sessions.conf"
-  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash PATH="$home/.local/bin:$PATH" "$BIN" sync --push 2>&1)"; rc=$?
+  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push 2>&1)"; rc=$?
+  unset -f ssh
   if [ "$rc" -eq 0 ] && grep -qxF 'api.v2 | me | claude | default | ~' "$remote" && [ "$(grep -c '^apiXv2' "$remote")" -eq 1 ]; then
     pass "sync --push pushes the line whose session name matches exactly"
   else
@@ -130,17 +159,19 @@ test_sync_push_matches_session_name_exactly() {
 
 test_vm_create_pushes_new_session_to_other_machines() {
   local td home; td="$(mktemp -d)"; home="$td/home"
-  mkdir -p "$home/.local/bin" "$home/.config/go-with-me" "$td/cfg"
+  mkdir -p "$home/.config/go-with-me" "$td/cfg"
   printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
   printf 'site | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
   echo me > "$td/cfg/self"
   printf 'site | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
-  # Fake ssh runs the remote script locally; fake limactl accepts every subcommand.
-  printf '#!/bin/sh\nexec "$SHELL" -l -s\n' > "$home/.local/bin/ssh"
-  printf '#!/bin/sh\nexit 0\n' > "$home/.local/bin/limactl"
-  chmod +x "$home/.local/bin/ssh" "$home/.local/bin/limactl"
+  # Exported bash functions (not PATH scripts) so they win over Homebrew's bin dir: fake ssh
+  # runs the remote script locally against the temp HOME, fake limactl accepts every subcommand.
+  ssh() { exec "$SHELL" -l -s; }
+  limactl() { :; }
+  export -f ssh limactl
   local out rc remote="$home/.config/go-with-me/sessions.conf"
-  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash PATH="$home/.local/bin:$PATH" "$BIN" vm create devbox --on box --cpus 2 --memory 4 --disk 20 2>&1)"; rc=$?
+  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" vm create devbox --on box --cpus 2 --memory 4 --disk 20 2>&1)"; rc=$?
+  unset -f ssh limactl
   if [ "$rc" -eq 0 ] && grep -qxF 'site | me | claude | default | ~' "$remote" && grep -q '^devbox[[:space:]]*|[[:space:]]*devbox[[:space:]]*|[[:space:]]*claude' "$remote"; then
     pass "vm create pushes the new session to the other machines"
   else
