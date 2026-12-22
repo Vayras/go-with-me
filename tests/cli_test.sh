@@ -358,6 +358,26 @@ test_vm_names_and_yes_flag_are_parsed_safely() {
   teardown
 }
 
+test_send_uses_a_unique_tmux_buffer_per_call() {
+  setup
+  export TD
+  tmux() { printf '%s\n' "$*" >> "$TD/tmux_calls"; return 0; }
+  export -f tmux
+  gwm send site "one" >/dev/null 2>&1
+  gwm send site "two" >/dev/null 2>&1
+  printf 'x\n' > "$TD/f.txt"
+  gwm share "$TD/f.txt" site >/dev/null 2>&1 || true   # deliver → type_into
+  unset -f tmux
+  local buffers; buffers="$(awk '{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort -u)"
+  if [ "$(awk '{for(i=1;i<=NF;i++) if($i=="-b") c++} END{print c+0}' "$TD/tmux_calls")" -ge 3 ] && [ "$(wc -l <<<"$buffers" | tr -d ' ')" -ge 3 ] \
+     && ! grep -qxE 'gwm|gwmfile' <<<"$buffers"; then
+    pass "send and type-into use a unique tmux buffer each time"
+  else
+    fail "tmux buffer names were not unique: [$(tr '\n' ' ' <<<"$buffers")] calls=[$(tr '\n' ';' < "$TD/tmux_calls" 2>/dev/null)]"
+  fi
+  teardown
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd
