@@ -651,9 +651,11 @@ history_run() {  # history_run <host> <name> <lines|-1> <folder> <config-dir> [t
 acct_dir() { if [ -n "${1:-}" ] && [ "$1" != default ] && [ "$1" != - ]; then echo "\$HOME/.config/go-with-me/accounts/$1"; else echo "\$HOME/.claude"; fi; }
 cmd_history() {  # gwm history <session>|--all [lines]: the session's Claude conversation, from the machine it runs on
   local n="${1:-}" k="${2:-40}"; [ -n "$n" ] || die "usage: gwm history <session>|--all [lines]"
+  [[ "$k" =~ ^[0-9]+$ ]] || die "lines must be a non-negative number"
   if [ "$n" = --all ]; then
     sessions | awk -F'\t' '$3=="claude"{print $1}' | while read -r x; do cmd_history "$x" "$k"; echo; echo "────────"; done; return
   fi
+  [[ "$n" =~ $NAME_RE ]] || die "unknown session '$n' (gwm sessions · gwm archive)"
   if ! sfield "$n" 1 >/dev/null 2>&1; then   # closed? use its archive record
     local rec; rec="$(archive_records | awk -F'\t' -v n="$n" '$1==n' | sort -t$'\t' -k7 | tail -1)"
     [ -n "$rec" ] || die "unknown session '$n' (gwm sessions · gwm archive)"

@@ -37,6 +37,15 @@ test_peek_rejects_injected_line_count() {
   teardown
 }
 
+test_history_rejects_injected_arguments() {
+  setup
+  local marker="$TD/PWNED_HISTORY"
+  expect_refused "history rejects an injected line count" "$marker" history site "1'; touch '$marker'; echo '"
+  expect_refused "history --all rejects an injected line count" "$marker" history --all "1'; touch '$marker'; echo '"
+  expect_refused "history rejects an unsafe session name" "$marker" history "x'; touch '$marker'; echo '"
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
