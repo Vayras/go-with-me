@@ -121,9 +121,9 @@ impl Terminal {
     /// Type text the way a paste does (bracketed, so Claude Code treats it as one paste).
     pub fn paste(&self, text: &str) {
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
-        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let text = clean_paste(text);
         if bracketed {
-            self.write(format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")));
+            self.write(format!("\x1b[200~{text}\x1b[201~"));
         } else {
             self.write(text);
         }
@@ -505,6 +505,19 @@ fn mouse_report(sgr: bool, button: u8, col: usize, row: usize, pressed: bool) ->
     }
 }
 
+/// Normalise clipboard text for the PTY. Newlines become carriage returns (what Enter sends)
+/// and tabs are kept. Every other control character is dropped in bracketed *and* plain paste:
+/// without bracketed paste the application reads the bytes as live keystrokes, so an ESC
+/// sequence or Ctrl-C/Ctrl-D copied from a transcript, web page or agent output would otherwise
+/// be executed by the terminal.
+fn clean_paste(text: &str) -> String {
+    text.replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|c| *c == '\t' || *c == '\r' || !c.is_control())
+        .collect()
+}
+
 /// The bytes a key press sends (xterm conventions). Plain printable keys come through as text events instead.
 fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     let esc = |s: &str| Some(s.as_bytes().to_vec());
@@ -632,6 +645,15 @@ mod tests {
         assert_eq!(key_bytes(Key::ArrowUp, m(false, false, false), true).unwrap(), b"\x1bOA");
         assert_eq!(key_bytes(Key::ArrowUp, m(false, false, true), false).unwrap(), b"\x1b[1;2A");
         assert!(key_bytes(Key::A, m(false, false, false), false).is_none());
+    }
+
+    #[test]
+    fn paste_sanitises_control_bytes() {
+        assert_eq!(clean_paste("a\nb\r\nc"), "a\rb\rc");
+        assert_eq!(clean_paste("keep\ttabs"), "keep\ttabs");
+        // ESC, Ctrl-C, Ctrl-D, BEL and DEL must not reach the PTY, in either paste mode.
+        assert_eq!(clean_paste("x\x1b[201~\x03\x04\x07\x7fy"), "x[201~y");
+        assert_eq!(clean_paste("caf\u{e9} \u{1b}[31mred"), "caf\u{e9} [31mred");
     }
 
     #[test]
