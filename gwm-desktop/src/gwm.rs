@@ -276,6 +276,17 @@ impl JobHandle {
         Self { child: Arc::new(Mutex::new(None)), cancelled: Arc::new(AtomicBool::new(false)) }
     }
 
+    /// Store the spawned child. If cancel() was called before the worker thread got here, kill
+    /// the child immediately so the cancellation is never lost.
+    fn attach(&self, mut child: std::process::Child) {
+        if let Ok(mut guard) = self.child.lock() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                let _ = child.kill();
+            }
+            *guard = Some(child);
+        }
+    }
+
     /// Kill the job's process if it is still running. Safe to call after it has exited, and
     /// safe to call before the worker thread has stored the child (the flag catches that case).
     pub fn cancel(&self) {
@@ -320,14 +331,7 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
             })
         });
         let out = child.stdout.take();
-        if let Ok(mut guard) = h.child.lock() {
-            *guard = Some(child);
-            if h.cancelled.load(Ordering::SeqCst) {
-                if let Some(c) = guard.as_mut() {
-                    let _ = c.kill();
-                }
-            }
-        }
+        h.attach(child);
         let mut last = String::new();
         if let Some(out) = out {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
@@ -428,13 +432,19 @@ studio|H|23%|31/64G|qwen|-|40%\nstudio|M|qwen:latest|17.2\nstudio|S|work|3|1|✳
         h.cancel(); // worker thread hasn't stored the child yet
         assert!(h.cancelled.load(Ordering::SeqCst));
         let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        *h.child.lock().unwrap() = Some(child);
-        if h.cancelled.load(Ordering::SeqCst) {
-            if let Some(c) = h.child.lock().unwrap().as_mut() {
-                let _ = c.kill();
-            }
-        }
+        h.attach(child); // production path: store + honour the earlier cancel
         let mut child = h.child.lock().unwrap().take().unwrap();
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn job_handle_attach_without_cancel_keeps_child_running() {
+        let h = JobHandle::new();
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        h.attach(child);
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "attach must not kill an uncancelled child");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
