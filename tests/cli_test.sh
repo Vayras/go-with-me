@@ -493,22 +493,23 @@ test_history_uses_the_live_process_transcript() {
   cat > "$bin/tmux" <<EOF
 #!/bin/bash
 case "\$1" in
-  display) echo 100 ;;
+  display) case "\$*" in *pane_current_path*) echo "$proj" ;; *session_created*) echo 1 ;; *) echo 100 ;; esac ;;
   show-environment) echo "CLAUDE_CONFIG_DIR=$cfg" ;;
 esac
 EOF
   printf '#!/bin/bash\necho "200 100 claude"\n' > "$bin/ps"
+  # Realistic lsof -Ffn output: field type f, then name n. Only cwd and wanted.jsonl are real targets.
   cat > "$bin/lsof" <<EOF
 #!/bin/bash
-case "\$*" in *"-d cwd"*) echo "n$proj" ;; *) echo "n$cfg/projects/$slug/wanted.jsonl" ;; esac
+printf 'p200\nfcwd\nn%s\nftxt\nn/usr/local/bin/claude\nf6\nn%s/history.jsonl\nf7\nn%s/projects/%s/subagents/agent-1.jsonl\nf8\nn%s/projects/%s/wanted.jsonl\n' "$proj" "$cfg" "$cfg" "$slug" "$cfg" "$slug"
 EOF
   chmod +x "$bin/tmux" "$bin/ps" "$bin/lsof"
   printf 'site | me | claude | default | %s\n' "$proj" > "$TD/sessions.conf"
   local out; out="$(gwm history site 5 2>&1)"
-  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]]; then
+  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]] && [[ "$out" == *"$proj"* ]]; then
     pass "history follows the transcript the live claude process has open"
   else
-    fail "history picked the wrong transcript: $out"
+    fail "history picked the wrong transcript or folder: $out"
   fi
   teardown
 }
