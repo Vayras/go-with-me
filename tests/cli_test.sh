@@ -228,6 +228,18 @@ test_ssh_calls_pass_end_of_options() {
   teardown
 }
 
+test_demo_refuses_commands_that_touch_real_machines() {
+  local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
+  local out rc cmd
+  for cmd in "pull qwen" "login work" "web token" "add box --via ssh --address 127.0.0.1 --user me --yes"; do
+    out="$(HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo $cmd 2>&1)"; rc=$?
+    if [ "$rc" -ne 0 ] && [[ "$out" == *"demo only supports"* ]]; then pass "demo refuses: $cmd"; else fail "demo allowed: $cmd (rc=$rc, out=$out)"; fi
+  done
+  out="$(HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo sessions 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && [[ "$out" == *"landing-page"* ]]; then pass "demo sessions still works on the demo data"; else fail "demo sessions (rc=$rc, out=$out)"; fi
+  rm -rf "$td"
+}
+
 test_demo_reuses_and_cleans_its_config_directory() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp"
   local before after_second after_kill

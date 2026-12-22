@@ -64,8 +64,15 @@ SCRIPT="$(readlink "$0" 2>/dev/null || echo "$0")"
 case "$SCRIPT" in /*) ;; *) SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$SCRIPT")";; esac
 DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
 ME="$DIR/go-with-me"
+die() { echo "go-with-me: $*" >&2; exit 1; }
 CFG="${GWM_CONFIG:-$HOME/.config/go-with-me}"
 if [ "${1:-}" = demo ]; then   # `gwm demo`: the real hub with pretend machines — no SSH, no logins, nothing real touched
+  # The demo only stubs reads/probes; anything that would touch real machines, the tailnet, the
+  # real Claude/ollama installs or ~/.config must not run with the demo's GWM_DEMO set.
+  case "${2:-open}" in
+    open|status|board|kill|sessions|hosts|attach|attach-coordinator|sidebar|_shell|_data|_startcmd) ;;
+    *) die "gwm demo only supports: open, status, board, kill, sessions, hosts" ;;
+  esac
   # One fixed per-user directory instead of a fresh mktemp on every invocation: the hub's tabs and
   # sidebar (and later `gwm demo` commands) inherit GWM_CONFIG and must keep reading it after this
   # process execs zellij, and `gwm demo kill` removes the same directory when the demo is over.
@@ -82,7 +89,6 @@ ACCT_DIR='$HOME/.config/go-with-me/accounts'   # expanded on the target host
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
 c() { [ -t 1 ] && printf '\033[%sm' "$1" || true; }
-die() { echo "go-with-me: $*" >&2; exit 1; }
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 self_name() { [ -f "$SELF_FILE" ] && cat "$SELF_FILE" || true; }
 

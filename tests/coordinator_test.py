@@ -9,22 +9,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETTINGS = os.path.join(ROOT, "coordinator", ".claude", "settings.json")
 CLI = os.path.join(ROOT, "go-with-me")
 
-# Commands the coordinator must ask about before running (mutating, or documented as "ask first").
-GUARDED = {
-    "run", "send", "close", "stop", "restart", "new", "open", "attach", "vm", "add", "remove",
-    "sync", "web", "spawn", "resume", "login", "pull", "opencode-setup", "share", "paste",
-    "chrome", "_chrome-tunnel", "coordinator", "kill", "init", "tailscale", "keys", "edit",
-}
-
 # Read-only commands the coordinator is told it can run freely (CLAUDE.md), plus plain listings.
+# Every other command the CLI dispatches must be in the ask list.
 FREE = {
     "status", "history", "peek", "models", "accounts", "who", "archive", "sessions", "hosts",
     "doctor", "tailnet", "discover", "help",
 }
-
-# Entry points for the hub UI, the key bindings and internal helpers — not meant to be run by the
-# coordinator at all (several block on a terminal or stdin).
-INTERNAL = {"board", "attach-coordinator", "pick", "sidebar", "_tailnet", "_data", "_startcmd", "_shell"}
 
 
 def ask_list():
@@ -33,14 +23,14 @@ def ask_list():
 
 
 def dispatched_commands():
-    """Subcommands listed in the CLI's top-level dispatch `case "${1:-open}" in ... esac`."""
+    """Subcommands the CLI can run: the `gwm demo` branch, plus the top-level dispatch case."""
     with open(CLI, encoding="utf-8") as f:
         text = f.read()
     start = text.index('case "${1:-open}" in')
     block = text[start:].split("\n", 1)[1]
     end = re.search(r"^esac\b", block, re.M)
     block = block[: end.start()] if end else block
-    names = set()
+    names = {"demo"}  # handled before the case block, then dispatches normally
     # Entries look like `name)` or `stop|restart)` at the start of a line or after `;;`.
     for m in re.finditer(r"(?:^|;;)\s*([A-Za-z_][A-Za-z0-9_|.-]*)\)", block):
         for name in m.group(1).split("|"):
@@ -50,6 +40,16 @@ def dispatched_commands():
         for name in m.group(1).split("|"):
             names.add(name)
     return names
+
+
+def asked_commands(asks):
+    """Command names covered by `Bash(gwm <cmd>:*)` / `Bash(go-with-me <cmd>:*)` rules."""
+    out = set()
+    for rule in asks:
+        m = re.match(r"^Bash\((?:gwm|go-with-me) ([^:)]+):\*\)$", rule)
+        if m:
+            out.add(m.group(1))
+    return out
 
 
 def main():
@@ -73,25 +73,29 @@ def main():
     missing_gwm = [a for a in go_only if a.replace("Bash(go-with-me ", "Bash(gwm ", 1) not in asks]
     check(not missing_gwm, f"every guarded go-with-me command has a gwm alias: missing {missing_gwm}")
 
-    for cmd in sorted(GUARDED):
+    check("Bash(ssh:*)" in asks, "ssh stays in the ask list")
+
+    # Every subcommand the CLI can run must be a deliberate decision: either read-only and free,
+    # or guarded (asked) under both names. This catches new subcommands added without a rule.
+    dispatched = dispatched_commands()
+    guarded = dispatched - FREE
+    check("run" in dispatched and "status" in dispatched and "demo" in dispatched,
+          f"parsed the CLI dispatch table (found {len(dispatched)} commands)")
+
+    for cmd in sorted(guarded):
         check(f"Bash(gwm {cmd}:*)" in asks and f"Bash(go-with-me {cmd}:*)" in asks,
               f"'{cmd}' is in the ask list under both names")
-
-    check("Bash(ssh:*)" in asks, "ssh stays in the ask list")
 
     leaked = sorted(c for c in FREE if f"Bash(gwm {c}:*)" in asks or f"Bash(go-with-me {c}:*)" in asks)
     check(not leaked, f"read-only commands stay free (unexpectedly asked: {leaked})")
 
-    # Every subcommand the CLI dispatches must be a deliberate decision: guarded, free, or internal.
-    # This catches new subcommands (like stop|restart or _chrome-tunnel) added without a rule.
-    dispatched = dispatched_commands()
-    unknown = sorted(dispatched - GUARDED - FREE - INTERNAL)
-    check("run" in dispatched and "status" in dispatched, f"parsed the CLI dispatch table (found {len(dispatched)} commands)")
-    check(not unknown, f"every dispatched subcommand is classified (unclassified: {unknown})")
-    overlap = sorted((GUARDED & FREE) | (GUARDED & INTERNAL) | (FREE & INTERNAL))
-    check(not overlap, f"GUARDED/FREE/INTERNAL are disjoint (overlap: {overlap})")
-    missing_guard = sorted(dispatched & GUARDED)
-    check(set(missing_guard) == set(GUARDED), f"GUARDED has no stale entries (stale: {sorted(GUARDED - dispatched)})")
+    asked = asked_commands(asks)
+    extras = sorted(asked - guarded)
+    check(not extras, f"no ask rule for a command that isn't guarded (unexpected: {extras})")
+    unparsed = sorted(r for r in asks if r != "Bash(ssh:*)" and r not in {
+        f"Bash({n} {c}:*)" for n in ("gwm", "go-with-me") for c in asked
+    })
+    check(not unparsed, f"every ask rule has the expected shape (unparsed: {unparsed})")
 
     print(f"{'failed' if failed else 'all checks passed'}" + (f": {failed} failed" if failed else ""))
     return 1 if failed else 0

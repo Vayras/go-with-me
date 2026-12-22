@@ -126,6 +126,10 @@ against another build (for example `main` to confirm the security tests fail the
 - `sync_session` only propagates `sessions.conf`; the `hosts.conf` row for a new VM stays local
   (other machines need that host entry to reach the VM).
 - OSC 52 clipboard **writes** (`ClipboardStore`) remain supported; only reads are ignored.
+- The coordinator ask rules match the literal `gwm …` / `go-with-me …` prefix. Path-qualified
+  calls (`../go-with-me run …`, `/opt/homebrew/bin/gwm …`) do not match, and Claude Code's
+  permission rules cannot contain the coordinator's shell; the ask list is a guard rail, not a
+  sandbox.
 - `gwm vm create` still expects a fresh `hosts.conf` row check by `grep`, which treats the
   validated VM name (letters, digits, `-`, `_`) literally enough; no regex metacharacters are
   allowed in VM names.
