@@ -487,18 +487,20 @@ close_tab() {  # close the hub tab for <session>, if open
   [ -n "$id" ] && zellij --session "$HUBNAME" action close-tab-by-id "$id" >/dev/null 2>&1
   renumber_tabs
 }
-sync_session() {  # sync_session add <name> <line> | remove <name>: keep every machine's sessions.conf in step
-  local op="$1" n="$2" line="${3:-}" enc h t
+sync_file_row() {  # sync_file_row <file> add <name> <line> | remove <name>: keep every machine's copy in step
+  local file="$1" op="$2" n="$3" line="${4:-}" enc h t
   enc="$(printf '%s\n' "$line" | base64 | tr -d '\n')"
   while IFS=$'\t' read -r h t _; do
     is_local "$h" && continue; case "$t" in vm:*) continue;; esac
     if [ "$op" = add ]; then
-      run_script "$h" "f=~/.config/go-with-me/sessions.conf; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f || printf %s $enc | base64 -d >> \$f" >/dev/null 2>&1
+      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f || printf %s $enc | base64 -d >> \$f" >/dev/null 2>&1
     else
-      run_script "$h" "f=~/.config/go-with-me/sessions.conf; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$f.new && mv \$f.new \$f" >/dev/null 2>&1
+      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$f.new && mv \$f.new \$f" >/dev/null 2>&1
     fi || echo "$(c 33)•$(c 0) couldn't update '$h' (offline?) — it'll catch up next time you run gwm add or gwm sync there"
   done < <(hosts)
 }
+sync_session() { sync_file_row sessions.conf "$@"; }
+sync_host()    { sync_file_row hosts.conf "$@"; }
 start_detached() {  # start_detached <name> <program…>: start a saved session in the background running a program
   local n="$1" h; h="$(sfield "$n" 2)"
   START_PROG="unset $CLAUDE_MARKERS; $2; exec \$SHELL -l" START_DETACHED=1 run_script "$h" "$(START_PROG="unset $CLAUDE_MARKERS; $2; exec \$SHELL -l" START_DETACHED=1 start_cmd "$n")" >/dev/null 2>&1
@@ -811,22 +813,32 @@ cmd_vm() {
         printf "Delete VM '%s' on %s and everything inside it? [y/N] " "$name" "$ON"; read -r r; case "$r" in y|Y|yes) ;; *) echo Cancelled.; return;; esac
       fi
       run_script "$ON" "limactl delete --force $name" && {
+        local sn
+        while IFS=$'\t' read -r sn _; do [ -n "$sn" ] && sync_session remove "$sn"; done < <(sessions | awk -F'\t' -v n="$name" '$2==n')
         awk -F'|' -v n="$name" '{v=$1; t=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",t)} !(v==n && t ~ /^vm:/)' "$HOSTS" > "$HOSTS.new" && mv "$HOSTS.new" "$HOSTS"
         awk -F'|' -v n="$name" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
+        sync_host remove "$name"
         echo "Deleted VM $name and removed it from your config."; } ;;
     create)
       echo "Creating Linux VM '$name' on $ON ($cpus CPUs, ${mem}GB RAM, ${disk}GB disk). First time downloads Ubuntu (~600MB)…"
       run_script "$ON" "limactl create --name=$name --cpus=$cpus --memory=$mem --disk=$disk --tty=false template:default && limactl start $name" || die "VM creation failed"
       echo "Installing tmux, git and Claude Code inside the VM…"
       run_script "$ON" "limactl shell --workdir / $name -- bash -lc 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux git curl >/dev/null && curl -fsSL https://claude.ai/install.sh | bash'"
-      grep -q "^$name[[:space:]]*|" "$HOSTS" || printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)\n' "$name" "$ON" "$name" "$ON" "$cpus" "$mem" >> "$HOSTS"
-      if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
-        sync_session add "$name" "$(cmd_sync_line "$name")"
+      local hline sline
+      if grep -q "^$name[[:space:]]*|" "$HOSTS"; then
+        hline="$(awk -F'|' -v n="$name" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$HOSTS")"
       else
-        local sline; sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
-        printf '%s\n' "$sline" >> "$SESSIONS"
-        sync_session add "$name" "$sline"
+        hline="$(printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)' "$name" "$ON" "$name" "$ON" "$cpus" "$mem")"
+        printf '%s\n' "$hline" >> "$HOSTS"
       fi
+      sync_host add "$name" "$hline"
+      if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
+        sline="$(cmd_sync_line "$name")"
+      else
+        sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
+        printf '%s\n' "$sline" >> "$SESSIONS"
+      fi
+      sync_session add "$name" "$sline"
       echo "Done. Added host + session '$name'. Sign Claude in inside it:  gwm login default --on $name"
       echo "Restart the hub to get its tab:  gwm kill && gwm" ;;
     *) die "usage: gwm vm create|list|start|stop|delete" ;;

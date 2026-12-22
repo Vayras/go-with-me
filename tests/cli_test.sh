@@ -194,6 +194,7 @@ test_vm_create_pushes_new_session_to_other_machines() {
   printf 'site | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
   echo me > "$td/cfg/self"
   printf 'site | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
+  cp "$td/cfg/hosts.conf" "$home/.config/go-with-me/hosts.conf"
   # Exported bash functions (not PATH scripts) so they win over Homebrew's bin dir: fake ssh
   # runs the remote script locally against the temp HOME, fake limactl accepts every subcommand.
   ssh() { exec "$SHELL" -l -s; }
@@ -202,10 +203,36 @@ test_vm_create_pushes_new_session_to_other_machines() {
   local out rc remote="$home/.config/go-with-me/sessions.conf"
   out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" vm create devbox --on box --cpus 2 --memory 4 --disk 20 2>&1)"; rc=$?
   unset -f ssh limactl
-  if [ "$rc" -eq 0 ] && grep -qxF 'site | me | claude | default | ~' "$remote" && grep -q '^devbox[[:space:]]*|[[:space:]]*devbox[[:space:]]*|[[:space:]]*claude' "$remote"; then
-    pass "vm create pushes the new session to the other machines"
+  local rhosts="$home/.config/go-with-me/hosts.conf"
+  if [ "$rc" -eq 0 ] && grep -qxF 'site | me | claude | default | ~' "$remote" && grep -q '^devbox[[:space:]]*|[[:space:]]*devbox[[:space:]]*|[[:space:]]*claude' "$remote" \
+     && grep -q '^devbox[[:space:]]*|[[:space:]]*vm:box/devbox[[:space:]]*|' "$rhosts"; then
+    pass "vm create pushes the new host and session rows to the other machines"
   else
-    fail "vm create did not push the new session (rc=$rc) remote=[$(tr '\n' ';' < "$remote" 2>/dev/null)] out=$out"
+    fail "vm create did not push the new rows (rc=$rc) remote_sessions=[$(tr '\n' ';' < "$remote" 2>/dev/null)] remote_hosts=[$(tr '\n' ';' < "$rhosts" 2>/dev/null)] out=$out"
+  fi
+  rm -rf "$td"
+}
+
+test_vm_delete_removes_vm_rows_from_other_machines() {
+  local td home; td="$(mktemp -d)"; home="$td/home"
+  mkdir -p "$home/.config/go-with-me" "$td/cfg"
+  printf 'me     | me@127.0.0.1 | this machine\nbox    | me@box | test remote\ndevbox | vm:box/devbox | Linux VM on box (2 CPU, 4GB)\n' > "$td/cfg/hosts.conf"
+  printf 'site   | me | claude | default | ~\ndevbox | devbox | claude | default | ~\nkeep   | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
+  echo me > "$td/cfg/self"
+  cp "$td/cfg/hosts.conf" "$home/.config/go-with-me/hosts.conf"
+  cp "$td/cfg/sessions.conf" "$home/.config/go-with-me/sessions.conf"
+  ssh() { exec "$SHELL" -l -s; }
+  limactl() { :; }
+  export -f ssh limactl
+  local out rc remote_s="$home/.config/go-with-me/sessions.conf" remote_h="$home/.config/go-with-me/hosts.conf"
+  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" vm delete devbox --yes 2>&1)"; rc=$?
+  unset -f ssh limactl
+  if [ "$rc" -eq 0 ] && ! grep -q '^devbox[[:space:]]*|' "$remote_s" && ! grep -q '^devbox[[:space:]]*|' "$remote_h" \
+     && grep -q '^site[[:space:]]*|' "$remote_s" && grep -q '^keep[[:space:]]*|' "$remote_s" \
+     && ! grep -q '^devbox[[:space:]]*|' "$td/cfg/sessions.conf" && ! grep -q '^devbox[[:space:]]*|' "$td/cfg/hosts.conf"; then
+    pass "vm delete removes the VM's host and session rows from other machines too"
+  else
+    fail "vm delete left rows behind (rc=$rc) remote_sessions=[$(tr '\n' ';' < "$remote_s" 2>/dev/null)] remote_hosts=[$(tr '\n' ';' < "$remote_h" 2>/dev/null)] out=$out"
   fi
   rm -rf "$td"
 }
