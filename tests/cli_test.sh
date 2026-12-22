@@ -73,6 +73,13 @@ test_vm_create_rejects_bad_numeric_flags() {
   teardown
 }
 
+test_spawn_rejects_bad_engine_for_existing_session() {
+  setup
+  local marker="$TD/PWNED_SPAWN"
+  expect_refused "spawn rejects an injected engine on an existing session" "$marker" spawn site --on me --engine "x'; touch '$marker'; echo '"
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

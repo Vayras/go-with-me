@@ -489,6 +489,7 @@ cmd_spawn() {  # gwm spawn <name> --on <machine> [--engine e] [--account a] [--f
     --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;;
     --prompt) prompt="$2"; shift 2;; *) n="$1"; shift;; esac; done
   [ -n "$n" ] && [ -n "$h" ] || die "usage: gwm spawn <name> --on <machine> [--engine claude] [--account a] [--folder f] [--prompt \"task\"]"
+  [[ "$e" =~ ^[A-Za-z0-9._-]+$ ]] || die "engine must be a program name like claude, opencode, kimi or shell"
   [ "$e" = claude ] || a="-"
   ensure_host "$h"; h="$ENSURED"
   sfield "$n" 1 >/dev/null 2>&1 || GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "$a" --folder "$f" </dev/null >/dev/null || exit 1
