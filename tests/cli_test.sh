@@ -197,6 +197,37 @@ test_vm_create_pushes_new_session_to_other_machines() {
   rm -rf "$td"
 }
 
+test_add_rejects_ssh_option_injection() {
+  setup
+  local out rc
+  out="$(gwm add box --via ssh --address 127.0.0.1 --user '-oProxyCommand=echo pwned' 2>&1)"; rc=$?
+  case "$rc:$out" in *"user:"*) pass "add rejects a username that looks like an ssh option" ;; *) fail "add hostile --user (rc=$rc, out=$out)" ;; esac
+  out="$(gwm add box --via ssh --address '-F/tmp/sshcfg' 2>&1)"; rc=$?
+  case "$rc:$out" in *"address:"*) pass "add rejects an address that looks like an ssh option" ;; *) fail "add hostile --address (rc=$rc, out=$out)" ;; esac
+  # hosts.conf rows whose target could be parsed by ssh as an option are skipped.
+  printf 'me   | me@127.0.0.1 | this machine\nbad1 | -F.sshcfg | x\nbad2 | -oProxyCommand=x@host | x\nbad3 | user@-host | x\nok2  | alice@box.local | x\n' > "$TD/hosts.conf"
+  out="$(GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" hosts 2>&1)"
+  if ! grep -q '^bad' <<<"$out" && grep -q '^ok2 ' <<<"$out" && grep -q '^me ' <<<"$out"; then pass "hosts skips targets that start with '-'"; else fail "hosts target filtering: $out"; fi
+  teardown
+}
+
+test_ssh_calls_pass_end_of_options() {
+  setup
+  export TD
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | alice@box.local | test remote\n' > "$TD/hosts.conf"
+  ssh() { printf '%s\n' "$@" > "$TD/ssh_args"; }
+  export -f ssh
+  gwm models --on box >/dev/null 2>&1
+  unset -f ssh
+  # "alice@box.local" must be the argument immediately after "--".
+  if [ -f "$TD/ssh_args" ] && [ "$(grep -A1 -x -- '--' "$TD/ssh_args" | tail -1)" = "alice@box.local" ]; then
+    pass "remote ssh calls pass -- before the saved target"
+  else
+    fail "ssh args were: [$(tr '\n' ' ' < "$TD/ssh_args" 2>/dev/null)]"
+  fi
+  teardown
+}
+
 test_demo_reuses_and_cleans_its_config_directory() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp"
   local before after_second after_kill

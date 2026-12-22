@@ -93,8 +93,11 @@ rows() {  # rows <file> <ncols>  → tab-separated, trimmed, comments skipped
     {o=""; for(i=1;i<=n;i++){v=$i; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); o=o (i>1?"\t":"") v} print o}' "$1"
 }
 # Config values end up inside commands on other machines, so only safe characters are accepted.
-NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.:-]+$|^vm:[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+$'
+NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.:-]*$|^vm:[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_-]*$'
 MODEL_RE='^[A-Za-z0-9][A-Za-z0-9._:/@-]*$'
+# A target, user or address must not start with "-": OpenSSH would parse it as an option (for
+# example -oProxyCommand=…). ssh calls also pass "--" before the destination.
+ADDR_RE='^[A-Za-z0-9][A-Za-z0-9_.:-]*$'
 # An account label is also a directory name under ~/.config/go-with-me/accounts, so unlike a
 # session name it cannot be ".", ".." or "-" (it must start with a letter, digit or _).
 ACCOUNT_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
@@ -137,7 +140,7 @@ $2" t; t="$(hfield "$h" 2)"
           run_script "$parent" "limactl shell --workdir / $vm -- bash -l -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then printf '%s\n' "$s" | env -u TMUX "${SHELL:-/bin/zsh}" -l -s
        else printf '%s\n' "$s" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o ServerAliveInterval=5 \
-              -o ServerAliveCountMax=2 -o LogLevel="${GWM_SSH_LOGLEVEL:-ERROR}" "$t" 'exec "$SHELL" -l -s'; fi ;;
+              -o ServerAliveCountMax=2 -o LogLevel="${GWM_SSH_LOGLEVEL:-ERROR}" -- "$t" 'exec "$SHELL" -l -s'; fi ;;
   esac
 }
 # run_tty <host> <command>   interactive (needs a terminal)
@@ -148,7 +151,7 @@ run_tty() {
           run_tty "$parent" "limactl shell --workdir / $vm -- bash -l -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then env -u TMUX -u TERM_SESSION_ID -u SHELL_SESSION_ID "${SHELL:-/bin/zsh}" -lc "$s"
        else ssh -t -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o LogLevel=ERROR \
-              "$t" "exec \"\$SHELL\" -lc \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
+              -- "$t" "exec \"\$SHELL\" -lc \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
   esac
 }
 # has_cmd <host> <program>: is it installed there? (checked by output — remote login shells don't pass exit codes back reliably)
@@ -992,7 +995,7 @@ pipe_host() {  # pipe_host <host> <sh script>: run it on a host with stdin/stdou
     vm:*) local parent="${t#vm:}"; parent="${parent%%/*}"; local vm="${t#*/}"
           pipe_host "$parent" "limactl shell --workdir / $vm -- sh -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then sh -c "$s"
-       else ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o LogLevel=ERROR "$t" \
+       else ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o LogLevel=ERROR -- "$t" \
               "sh -c \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
   esac
 }
@@ -1130,7 +1133,7 @@ cmd_chrome_tunnel() {  # (runs in the background) keep <host>'s 127.0.0.1:PORT p
   local h="$1" t wait=5 p up; t="$(hfield "$h" 2)"
   while chrome_up; do
     ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=5 \
-        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -R "127.0.0.1:$CHROME_PORT:127.0.0.1:$CHROME_PORT" "$t" & p=$!
+        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -R "127.0.0.1:$CHROME_PORT:127.0.0.1:$CHROME_PORT" -- "$t" & p=$!
     up=0; while kill -0 "$p" 2>/dev/null && chrome_up; do sleep 5; up=$((up+5)); done
     kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
     if [ "$up" -gt 30 ]; then wait=5; elif [ "$wait" -lt 60 ]; then wait=$((wait * 2)); fi   # offline / port taken: back off
@@ -1305,6 +1308,7 @@ cmd_add() {
     --address) addr="$2"; shift 2;; --user) user="$2"; shift 2;; --role) role="$2"; shift 2;; -y|--yes) yes=1; shift;;
     --via) via="$2"; shift 2;;
     *) n="$1"; shift;; esac; done
+  [ -z "$user" ] || [[ "$user" =~ $ACCOUNT_RE ]] || die "user: letters, digits, _ . - only, starting with a letter, digit or _"
   [ -n "$(self_name)" ] || die "run 'gwm init' on this machine first"
   local me mytarget; me="$(self_name)"; mytarget="$(hfield "$me" 2)"
   echo "$(c 1)Add a machine to go-with-me$(c 0)"
@@ -1341,6 +1345,7 @@ cmd_add() {
   fi
   [ -n "$addr" ] || die "no address given"
   addr="${addr#*@}"
+  [[ "$addr" =~ $ADDR_RE ]] || die "address: a host name or IP address (letters, digits and _ . : - only, not starting with -)"
 
   # 2. can we reach it at all?
   if ! nc -z -G 4 "$addr" 22 >/dev/null 2>&1; then
@@ -1357,8 +1362,9 @@ cmd_add() {
   # 3. which user?
   [ -n "$user" ] || { [ -n "$yes" ] && user="$(whoami)"; } || true
   [ -n "$user" ] || user="$(ask "Your username on that Mac (run 'whoami' there if unsure)" "$(whoami)")"
+  [[ "$user" =~ $ACCOUNT_RE ]] || die "user: letters, digits, _ . - only, starting with a letter, digit or _"
   local t="$user@$addr"
-  local sshq=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR)
+  local sshq=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR --)
 
   # 4. log in. Tailscale SSH: no keys — Tailscale vouches for you. Remote Login: copy this Mac's key once.
   if [ "$via" = tailscale ]; then
@@ -1415,7 +1421,7 @@ cmd_add() {
   local rkey=""
   if [ "$via" = tailscale ]; then
     case "$mytarget" in *.ts.net|*@100.*) ;; *) echo "$(c 33)•$(c 0) This Mac is saved as $mytarget — run $(c 1)gwm tailscale$(c 0) here so '$n' can reach it over Tailscale too";; esac
-    run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok &&
+    run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok &&
       echo "$(c 32)✓$(c 0) '$n' can reach this Mac too" || echo "$(c 33)•$(c 0) '$n' can't reach this Mac yet — run gwm tailscale here (it turns on Tailscale SSH)"
   else
     rkey="$(run_script_target "$t" '[ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -q -t ed25519 -N "" -C "go-with-me@'"$n"'" -f ~/.ssh/id_ed25519; cat ~/.ssh/id_ed25519.pub')"
@@ -1426,7 +1432,7 @@ cmd_add() {
   if [ -n "$rkey" ]; then
     mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
     grep -qF "$rkey" "$HOME/.ssh/authorized_keys" || echo "$rkey" >> "$HOME/.ssh/authorized_keys"
-    if run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok; then
+    if run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok; then
       echo "$(c 32)✓$(c 0) '$n' can reach this Mac too"
     else
       echo "$(c 33)•$(c 0) '$n' can't reach this Mac yet — turn on Remote Login here (System Settings → General → Sharing)"
@@ -1460,7 +1466,7 @@ cmd_add() {
   echo; echo "Done — '$n' is on your board.  gwm status  ·  gwm  ·  gwm open $n"
 }
 run_script_target() {  # like run_script, but for a raw user@address that isn't saved yet
-  printf '%s\n%s\n' "$PATHFIX" "$2" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR "$1" 'exec "$SHELL" -l -s'
+  printf '%s\n%s\n' "$PATHFIX" "$2" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- "$1" 'exec "$SHELL" -l -s'
 }
 cmd_remove() {
   local n="${1:-}"; [ -n "$n" ] || die "usage: gwm remove <machine>"; need_host "$n"
