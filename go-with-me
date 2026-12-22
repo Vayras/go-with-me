@@ -128,6 +128,35 @@ hfield() { hosts    | awk -F'\t' -v n="$1" -v f="$2" '$1==n{print $f; ok=1} END{
 sfield() { sessions | awk -F'\t' -v n="$1" -v f="$2" '$1==n{print $f; ok=1} END{exit !ok}'; }
 need_host()    { hfield "$1" 1 >/dev/null || die "unknown host '$1' (gwm hosts)"; }
 need_session() { sfield "$1" 1 >/dev/null || die "unknown session '$1' (gwm sessions)"; }
+# ---------- config writes ----------
+# Several gwm commands (and every machine's copy) write the same config files. Rewrites go through
+# a per-file mkdir lock and a unique temp file, so concurrent writers can't lose each other's rows.
+cfg_lock() {  # cfg_lock <file>: wait for the file's lock (a lock older than 60s is stale and cleared)
+  local lock="$1.lock" i=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    if [ -d "$lock" ] && [ $(( $(date +%s) - $(mtime "$lock") )) -gt 60 ]; then rm -rf "$lock"; continue; fi
+    i=$((i+1)); [ "$i" -ge 300 ] && { echo "go-with-me: timed out waiting for $lock" >&2; return 1; }
+    sleep 0.1
+  done
+  echo $$ > "$lock/pid"
+}
+cfg_unlock() { rm -rf "$1.lock"; }
+rewrite_file() {  # rewrite_file <file> <awk program> [awk options…]: filter a config file atomically under its lock
+  local f="$1" prog="$2"; shift 2
+  cfg_lock "$f" || return 1
+  awk "$@" "$prog" "$f" > "$f.tmp.$$" && mv "$f.tmp.$$" "$f"
+  local rc=$?
+  rm -f "$f.tmp.$$"
+  cfg_unlock "$f"
+  return $rc
+}
+append_file() {  # append_file <file> <line>: append one row under the same lock
+  cfg_lock "$1" || return 1
+  printf '%s\n' "$2" >> "$1"
+  local rc=$?
+  cfg_unlock "$1"
+  return $rc
+}
 is_local() { [ "$1" = "$(self_name)" ]; }
 
 # ---------- running things on hosts ----------
@@ -487,16 +516,23 @@ close_tab() {  # close the hub tab for <session>, if open
   [ -n "$id" ] && zellij --session "$HUBNAME" action close-tab-by-id "$id" >/dev/null 2>&1
   renumber_tabs
 }
-sync_file_row() {  # sync_file_row <file> add <name> <line> | remove <name>: keep every machine's copy in step
+sync_file_row() {  # sync_file_row <file> add|update <name> <line> | remove <name>: keep every machine's copy in step
   local file="$1" op="$2" n="$3" line="${4:-}" enc h t
   enc="$(printf '%s\n' "$line" | base64 | tr -d '\n')"
   while IFS=$'\t' read -r h t _; do
     is_local "$h" && continue; case "$t" in vm:*) continue;; esac
-    if [ "$op" = add ]; then
-      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f || printf %s $enc | base64 -d >> \$f" >/dev/null 2>&1
-    else
-      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$f.new && mv \$f.new \$f" >/dev/null 2>&1
-    fi || echo "$(c 33)•$(c 0) couldn't update '$h' (offline?) — it'll catch up next time you run gwm add or gwm sync there"
+    # The remote copy is written under the same kind of lock and with a unique temp file, so two
+    # machines syncing at once can't lose rows or leave a truncated file.
+    run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0
+l=\$f.lock; i=0; until mkdir \$l 2>/dev/null; do i=\$((i+1)); [ \$i -ge 100 ] && rm -rf \$l; sleep 0.1; done
+t=\$f.tmp.\$\$
+case $op in
+  remove) awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$t ;;
+  add) if awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f; then rmdir \$l; exit 0; fi
+       cp \$f \$t; printf %s $enc | base64 -d >> \$t ;;
+  update) awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$t; printf %s $enc | base64 -d >> \$t ;;
+esac
+mv \$t \$f; rmdir \$l" >/dev/null 2>&1 || echo "$(c 33)•$(c 0) couldn't update '$h' (offline?) — it'll catch up next time you run gwm add or gwm sync there"
   done < <(hosts)
 }
 sync_session() { sync_file_row sessions.conf "$@"; }
@@ -643,7 +679,7 @@ cmd_new() {
   { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   sfield "$n" 1 >/dev/null 2>&1 && die "a session called '$n' already exists"
   local line; line="$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$h" "$e" "$a" "$f")"
-  printf '%s\n' "$line" >> "$SESSIONS"
+  append_file "$SESSIONS" "$line" || die "couldn't write $SESSIONS"
   sync_session add "$n" "$line"
   [ -n "${GWM_NO_TAB:-}" ] || open_tab "$n"
   echo "$(c 32)✓$(c 0) Added '$n' ($e on $h$([ "$e" = claude ] && echo ", account $a"))."
@@ -669,7 +705,7 @@ cmd_close() {
   if sfield "$n" 1 >/dev/null 2>&1; then save_record "$h" "$n" "$(sfield "$n" 3)" "$(sfield "$n" 4)" "$(sfield "$n" 5)"
   else save_record "$h" "$n" claude default "~"; fi
   run_script "$h" "$(archive_cmd "$n"); tmux kill-session -t '=$PFX$n' 2>/dev/null" || true
-  awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
+  rewrite_file "$SESSIONS" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$n"
   sync_session remove "$n"
   close_tab "$n"
   echo "$(c 32)✓$(c 0) Closed '$n' on $h."
@@ -822,8 +858,8 @@ cmd_vm() {
       run_script "$ON" "limactl delete --force $name" && {
         local sn
         while IFS=$'\t' read -r sn _; do [ -n "$sn" ] && sync_session remove "$sn"; done < <(sessions | awk -F'\t' -v n="$name" '$2==n')
-        awk -F'|' -v n="$name" '{v=$1; t=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",t)} !(v==n && t ~ /^vm:/)' "$HOSTS" > "$HOSTS.new" && mv "$HOSTS.new" "$HOSTS"
-        awk -F'|' -v n="$name" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
+        rewrite_file "$HOSTS" '{v=$1; t=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",t)} !(v==n && t ~ /^vm:/)' -F'|' -v n="$name"
+        rewrite_file "$SESSIONS" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' -F'|' -v n="$name"
         sync_host remove "$name"
         echo "Deleted VM $name and removed it from your config."; } ;;
     create)
@@ -836,14 +872,14 @@ cmd_vm() {
         hline="$(awk -F'|' -v n="$name" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$HOSTS")"
       else
         hline="$(printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)' "$name" "$ON" "$name" "$ON" "$cpus" "$mem")"
-        printf '%s\n' "$hline" >> "$HOSTS"
+        append_file "$HOSTS" "$hline"
       fi
       sync_host add "$name" "$hline"
       if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
         sline="$(cmd_sync_line "$name")"
       else
         sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
-        printf '%s\n' "$sline" >> "$SESSIONS"
+        append_file "$SESSIONS" "$sline"
       fi
       sync_session add "$name" "$sline"
       echo "Done. Added host + session '$name'. Sign Claude in inside it:  gwm login default --on $name"
@@ -926,8 +962,10 @@ ensure_key() {  # make sure this machine has an SSH key; print the public key
   cat "$HOME/.ssh/id_ed25519.pub"
 }
 upsert_host() {  # upsert_host name target role
-  awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$HOSTS" > "$HOSTS.new"
-  printf '%-10s| %-40s| %s\n' "$1" "$2" "$3" >> "$HOSTS.new"; mv "$HOSTS.new" "$HOSTS"
+  cfg_lock "$HOSTS" || return 1
+  awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$HOSTS" > "$HOSTS.tmp.$$"
+  printf '%-10s| %-40s| %s\n' "$1" "$2" "$3" >> "$HOSTS.tmp.$$"; mv "$HOSTS.tmp.$$" "$HOSTS"
+  cfg_unlock "$HOSTS"
 }
 cmd_init() {
   local n="${1:-}"
@@ -1495,7 +1533,7 @@ cmd_add() {
   # 9. a tab for it
   if ! sessions | awk -F'\t' -v h="$n" '$2==h{f=1} END{exit !f}'; then
     if [ -z "$yes" ] && [ "$(ask "Also save a Claude Code session on '$n'? (y/n)" n)" = y ]; then
-      printf '%-14s| %-8s| %-9s| %-8s| %s\n' "$n" "$n" claude default "~" >> "$SESSIONS"; echo "$(c 32)✓$(c 0) Added session '$n'"
+      append_file "$SESSIONS" "$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$n" claude default "~")"; echo "$(c 32)✓$(c 0) Added session '$n'"
     fi
   fi
   echo; echo "Done — '$n' is on your board.  gwm status  ·  gwm  ·  gwm open $n"
@@ -1506,15 +1544,19 @@ run_script_target() {  # like run_script, but for a raw user@address that isn't 
 cmd_remove() {
   local n="${1:-}"; [ -n "$n" ] || die "usage: gwm remove <machine>"; need_host "$n"
   [ "$n" = "$(self_name)" ] && die "can't remove this machine"
-  awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$HOSTS" > "$HOSTS.new" && mv "$HOSTS.new" "$HOSTS"
-  awk -F'|' -v n="$n" '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
+  rewrite_file "$HOSTS" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$n"
+  rewrite_file "$SESSIONS" '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$n"
   echo "$(c 32)✓$(c 0) Removed '$n' and its sessions from this machine's config (nothing on '$n' was changed)."
 }
 cmd_sync_line() {  # cmd_sync_line <session>: its own line from sessions.conf (exact name, not a regex)
   awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$SESSIONS"
 }
 cmd_sync() { local h="$1"; need_host "$h"
-  for f in hosts.conf sessions.conf; do run_script "$h" "cat ~/.config/go-with-me/$f" > "$CFG/$f.new" && mv "$CFG/$f.new" "$CFG/$f"; done
+  for f in hosts.conf sessions.conf; do
+    cfg_lock "$CFG/$f" || continue
+    if run_script "$h" "cat ~/.config/go-with-me/$f" > "$CFG/$f.tmp.$$"; then mv "$CFG/$f.tmp.$$" "$CFG/$f"; else rm -f "$CFG/$f.tmp.$$"; fi
+    cfg_unlock "$CFG/$f"
+  done
   echo "Copied hosts + sessions config from $h."; }
 
 # check the config once per command (warnings), then read it quietly everywhere else
