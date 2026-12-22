@@ -120,6 +120,35 @@ def poller_survives_an_exception_and_keeps_polling():
     assert calls["data"] >= 2 and calls["sync"] >= 1, f"poller never reached data/sync again: {calls}"
 
 
+@test
+def persistent_tab_parse_error_does_not_block_data_loading():
+    import sidebar
+    calls = {"tabs": 0, "data": 0}
+
+    def bad_tabs():
+        calls["tabs"] += 1
+        raise ValueError("position is null")
+
+    def fake_data():
+        calls["data"] += 1
+
+    def fake_sleep(_):
+        if calls["data"] >= 2:
+            raise KeyboardInterrupt
+
+    saved = (sidebar.load_tabs, sidebar.load_data, sidebar.sync_tabs, sidebar.is_leader, sidebar.time.sleep)
+    sidebar.load_tabs, sidebar.load_data = bad_tabs, fake_data
+    sidebar.sync_tabs, sidebar.is_leader, sidebar.time.sleep = (lambda: None), (lambda: True), fake_sleep
+    try:
+        sidebar.poller()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sidebar.load_tabs, sidebar.load_data, sidebar.sync_tabs, sidebar.is_leader, sidebar.time.sleep = saved
+    assert calls["data"] >= 2, f"a persistent load_tabs error blocked load_data: {calls}"
+    assert calls["tabs"] >= 5, f"poller stopped after repeated tab errors: {calls}"
+
+
 if __name__ == "__main__":
     failed = 0
     for fn in TESTS:

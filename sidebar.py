@@ -171,12 +171,21 @@ def poller():
     while True:
         try:
             load_tabs()
-            if n % 4 == 0:
-                load_data()
-                if is_leader():
-                    sync_tabs()
         except Exception:
-            pass                                 # one malformed reply must not kill the poller
+            pass                                 # a bad tab reply must not block data loading
+        if n % 4 == 0:
+            data_ok = False
+            try:
+                load_data()
+                data_ok = True
+            except Exception:
+                pass
+            if data_ok:
+                try:
+                    if is_leader():
+                        sync_tabs()
+                except Exception:
+                    pass
         n += 1
         time.sleep(1.5)
 
