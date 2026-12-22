@@ -1442,6 +1442,9 @@ cmd_remove() {
   awk -F'|' -v n="$n" '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
   echo "$(c 32)✓$(c 0) Removed '$n' and its sessions from this machine's config (nothing on '$n' was changed)."
 }
+cmd_sync_line() {  # cmd_sync_line <session>: its own line from sessions.conf (exact name, not a regex)
+  awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$SESSIONS"
+}
 cmd_sync() { local h="$1"; need_host "$h"
   for f in hosts.conf sessions.conf; do run_script "$h" "cat ~/.config/go-with-me/$f" > "$CFG/$f.new" && mv "$CFG/$f.new" "$CFG/$f"; done
   echo "Copied hosts + sessions config from $h."; }
@@ -1486,7 +1489,7 @@ case "${1:-open}" in
   keys) shift; cmd_keys "$@" ;;
   web) shift; cmd_web "$@" ;;
   init) cmd_init "${2:-}" ;;  add) shift; cmd_add "$@" ;;  remove) [ $# -ge 2 ] || die "usage: gwm remove <machine>"; cmd_remove "$2" ;;  sync) [ $# -ge 2 ] || die "usage: gwm sync <host> | gwm sync --push"
-        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(grep -E "^[[:space:]]*$n[[:space:]]*\|" "$SESSIONS" | head -1)"; done < <(sessions); echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
+        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(cmd_sync_line "$n")"; done < <(sessions); echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
         else cmd_sync "$2"; fi ;;
   edit) ${EDITOR:-nano} "$HOSTS" "$SESSIONS" ;;
   -h|--help|help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$ME" ;;

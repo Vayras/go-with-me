@@ -108,6 +108,26 @@ EOF
   teardown
 }
 
+test_sync_push_matches_session_name_exactly() {
+  local td home; td="$(mktemp -d)"; home="$td/home"
+  mkdir -p "$home/.local/bin" "$home/.config/go-with-me" "$td/cfg"
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
+  # "api.v2" contains a regex dot; an earlier "apiXv2" row must not be picked up in its place.
+  printf 'apiXv2 | other | claude | default | ~\napi.v2 | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
+  echo me > "$td/cfg/self"
+  printf 'site | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
+  # Fake ssh: run the piped remote script in a login shell against the temp HOME.
+  printf '#!/bin/sh\nexec "$SHELL" -l -s\n' > "$home/.local/bin/ssh"; chmod +x "$home/.local/bin/ssh"
+  local out rc remote="$home/.config/go-with-me/sessions.conf"
+  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash PATH="$home/.local/bin:$PATH" "$BIN" sync --push 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'api.v2 | me | claude | default | ~' "$remote" && [ "$(grep -c '^apiXv2' "$remote")" -eq 1 ]; then
+    pass "sync --push pushes the line whose session name matches exactly"
+  else
+    fail "sync --push sent the wrong line (rc=$rc) remote=[$(tr '\n' ';' < "$remote" 2>/dev/null)] out=$out"
+  fi
+  rm -rf "$td"
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
