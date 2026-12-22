@@ -11,7 +11,7 @@ Layout, grouped by what belongs together:
 Click a line (or ↑/↓ + Enter) to jump; opening a stopped session starts it. Keys: n new · x close · r refresh · ? help.
 State comes from `gwm _data` (one shared, cached SSH sweep); tabs are driven with `zellij action`.
 """
-import curses, json, os, subprocess, sys, threading, time
+import curses, fcntl, json, os, subprocess, sys, threading, time
 
 GWM = sys.argv[1] if len(sys.argv) > 1 else "gwm"
 ICON = {"claude": "✻", "opencode": "◇", "shell": "$", "kimi": "◆", "codex": "◎", "gemini": "✦"}
@@ -91,24 +91,38 @@ HUB = os.environ.get("ZELLIJ_SESSION_NAME", "")
 seen_running = None   # sessions that were running at the previous check (None = first look)
 
 
+_leader_fd = None
+
+
 def is_leader():
-    """Only one sidebar per hub keeps the tabs in step (every tab has its own sidebar)."""
+    """Only one sidebar per hub keeps the tabs in step (every tab has its own sidebar).
+
+    Leadership is an flock held for the lifetime of this process, written to a file that records
+    the owner's PID. The kernel drops the lock when the process exits (even on a crash), so a
+    stale PID can't block the hub and a recycled PID can't impersonate a live leader; and two
+    sidebars polling at startup can't both win the way the old read-then-write check could.
+    """
+    global _leader_fd
     if not HUB:
         return False
+    if _leader_fd is not None:
+        return True
     lock = os.path.join(CFG, f".sidebar-leader-{HUB}")
     try:
-        other = int(open(lock).read().strip() or 0)
-    except (OSError, ValueError):
-        other = 0
-    if other and other != os.getpid():
-        try:
-            os.kill(other, 0); return False            # another sidebar is in charge
-        except OSError:
-            pass                                        # it's gone: take over
-    try:
-        open(lock, "w").write(str(os.getpid()))
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
         return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False                                   # another sidebar is in charge
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    _leader_fd = fd
     return True
 
 
