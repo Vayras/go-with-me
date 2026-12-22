@@ -531,7 +531,10 @@ cmd_resume() {  # gwm resume <name>: bring back a closed session, reopening its 
   local rec; rec="$(archive_records | awk -F'\t' -v n="$n" '$1==n' | sort -t$'\t' -k7 | tail -1)"
   [ -n "$rec" ] || die "no closed session called '$n' (see: gwm archive)"
   local h e a f sid; IFS=$'\037' read -r _ h e a f _ _ sid _ <<<"$(tr '\t' '\037' <<<"$rec")"
-  need_host "$h"; [[ "$sid" =~ ^[A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"
+  need_host "$h"
+  # A conversation id must not start with "-": `claude --resume <id>` would parse it as a flag
+  # (e.g. --dangerously-skip-permissions) instead of a session id.
+  if [ -n "$sid" ]; then [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"; fi
   GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "${a:-default}" --folder "${f:-~}" </dev/null >/dev/null || exit 1
   if [ "$e" = claude ] && [ -n "$sid" ]; then start_detached "$n" "claude --resume $sid" || die "couldn't start '$n' on $h"
   else start_detached "$n" "true" || die "couldn't start '$n' on $h"; fi

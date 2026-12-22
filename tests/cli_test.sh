@@ -150,6 +150,19 @@ EOF
   teardown
 }
 
+test_resume_rejects_flag_like_conversation_id() {
+  setup
+  local home="$TD/home" out rc
+  mkdir -p "$home/.config/go-with-me/archive"
+  cat > "$home/.config/go-with-me/archive/old-20260101-000000.json" <<'EOF'
+{"name":"old","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"--dangerously-skip-permissions","transcript":"/tmp/none.jsonl"}
+EOF
+  out="$(HOME="$home" GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" resume old 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"bad conversation id"* ]]; then pass "resume rejects a conversation id that looks like a flag"; else fail "resume sid validation (rc=$rc, out=$out)"; fi
+  if ! grep -q '^old ' "$TD/sessions.conf"; then pass "resume with a bad conversation id does not create the session"; else fail "resume created the session despite a bad conversation id"; fi
+  teardown
+}
+
 test_sync_push_matches_session_name_exactly() {
   local td home; td="$(mktemp -d)"; home="$td/home"
   mkdir -p "$home/.config/go-with-me" "$td/cfg"
