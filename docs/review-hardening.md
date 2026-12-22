@@ -4,9 +4,9 @@ This PR is a **collection of commits**, not one change. Each commit fixes one fi
 code review of `go-with-me`, carries its own regression tests, and explains itself in its commit
 message. **Do not squash it.** Review, revert, or cherry-pick it one commit at a time.
 
-The commits are ordered by severity — **High** (security) → **Medium** (bugs / desktop safety) →
-**Low** → **Nit** — and within a phase by file so a reader can follow one subsystem at a time.
-Each commit message starts with:
+Commits 1–19 are the original review findings, ordered by severity — **High** (security) →
+**Medium** (bugs / desktop safety) → **Low** → **Nit** — and within a phase by file so a reader can
+follow one subsystem at a time. Their messages start with:
 
 ```
 Review finding (<High|Medium|Low|Nit>): <what was wrong>
@@ -14,6 +14,10 @@ Review finding (<High|Medium|Low|Nit>): <what was wrong>
 
 followed by why it matters and what changed. When a commit fixes a security issue, the first
 paragraph names the command and the argument that could escape into a remote shell.
+
+Commits 20–29 are the reading guide plus follow-up fixes from the review rounds on this stack
+itself (two passes by Gemini, then Claude). Each body starts with `From the <first|second> Gemini
+review round (finding N): …`, names the concrete exploit or failure, and says how it was verified.
 
 ## How to read a commit
 
@@ -51,6 +55,16 @@ Short SHAs are from the branch as pushed; if the branch was rebased, match on th
 | 17 | Low | `390aeae` | Desktop · jobs | Closing a pending session's tab left its `gwm new` job running and its optimistic row behind. `run_job` now returns a `JobHandle`; closing cancels the child and forgets the job/row. |
 | 18 | Low | `462d0a7` | CLI · `demo` | `gwm demo` ran `mktemp -d` on every invocation and never removed it. Use one per-user dir under `$TMPDIR` (0700, owner-checked) and delete it in `gwm demo kill`. |
 | 19 | Nit | `d5e7f56` | CLI · `parse_on` | A trailing `--on` with no value hit `$2: unbound variable` under `set -u`. Check the argument and say what is missing. |
+| 20 | Docs | `5bc12d2` | Docs | Adds this reading guide. |
+| 21 | Review 1 | `884a808` | Tests · CLI | Six security regression tests passed on unpatched `main` (shared marker, missing validation-message assertion, Ollama payload taking the oMLX branch, no fake `limactl`, unsafe history name without an archive record, fake PATH `ssh` shadowed by Homebrew). Strengthen `tests/cli_test.sh`; `GWM_TEST_BIN` can point it at another build. |
+| 22 | Review 1 | `33db7fa` | Coordinator | Ask list had `gwm` rules without `go-with-me` aliases (so `go-with-me pull …` slipped past) and missed mutating commands `open`, `share`, `paste`, `chrome`, `coordinator`, `kill`, `init`, `tailscale`. Add both names for every guarded command; adds `tests/coordinator_test.py`. |
+| 23 | Review 1 | `6133cfa` | Desktop · jobs | Pre-store cancellation test re-implemented `run_job`'s logic instead of exercising it. Add `JobHandle::attach()` used by both `run_job` and the test; add a test that `attach` leaves an uncancelled child alone. |
+| 24 | Review 1 | `541fc43` | Desktop · jobs | Cancelling a pending job killed only its `bash` process; `ssh`/`rsync` grandchildren kept running and held the pipes open. Spawn jobs in their own process group and `SIGKILL` the group (`libc` direct dependency); test asserts a grandchild dies. |
+| 25 | Review 1 | `bc9f231` | CLI · accounts | `gwm login ..` passed `NAME_RE` and wrote Claude auth into `~/.config/go-with-me/` itself; `-` created an `accounts/-` dir. Add `ACCOUNT_RE` for `login`, `new --account`, and `sessions.conf` row validation. |
+| 26 | Review 1 | `0400948` | CLI · flags | `gwm opencode-setup --model` and `gwm spawn … --engine` with no value crashed with unbound-variable errors under `set -u`. Check the following argument and die clearly; tests for every flag. |
+| 27 | Review 2 | `ef7cdc2` | Coordinator | Ask list still missed `restart` (kills a session), `attach`, `keys` (edits Terminal plist), `edit`, `_chrome-tunnel` (opens an SSH tunnel) and their `go-with-me` aliases. Add them; `coordinator_test.py` now parses the CLI dispatch table and fails on any unclassified subcommand. |
+| 28 | Review 2 | `8d63969` | CLI · ssh | `gwm add --user '-oProxyCommand=…'` or `--address '-F…'` (also via `gwm new --user`) made ssh parse the value as an option; `TARGET_RE` allowed a leading `-` and ssh calls lacked `--`. Validate user/address, tighten `TARGET_RE`, pass `--` before every destination; tests fail on the previous commit. |
+| 29 | Review 2 | `9650c31` | CLI · flags | `new`, `add`, `_chrome-tunnel` and `_startcmd` still crashed on missing values/arguments under `set -u`. Add the checks and tests. |
 
 ## Dependencies and ordering
 
@@ -62,8 +76,11 @@ cross-commit code dependency exists:
 
 Test-harness dependencies:
 
-- `tests/cli_test.sh` is created in #1; later CLI commits append cases to it.
+- `tests/cli_test.sh` is created in #1; later CLI commits append cases to it, and #21 strengthens
+  its harness (unique marker clearing, expected-message checks, exported bash functions for
+  `ssh`/`limactl`/`tailscale`).
 - `tests/sidebar_test.py` is created in #12; #13 appends cases to it.
+- `tests/coordinator_test.py` is created in #22; #27 extends it to parse the CLI dispatch table.
 - Desktop tests are `#[cfg(test)]` modules inside `gwm-desktop/src/gwm.rs` and `src/term.rs`.
 
 ## Verifying a commit
@@ -74,20 +91,31 @@ From a checkout of any commit in the stack:
 bash -n go-with-me
 ./tests/cli_test.sh                    # CLI regression tests; no network, fake HOME/ssh/limactl, throwaway GWM_CONFIG
 python3 tests/sidebar_test.py          # from #12 onward
+python3 tests/coordinator_test.py      # from #22 onward
 (cd gwm-desktop && cargo test --offline)
 ```
 
-`tests/cli_test.sh` prints `ok - …` per case and exits non-zero if any fail. The `discover` test
-exports a `tailscale` bash function to shadow the real binary; the `sync`/`vm` tests use a fake
-`ssh` in the temp HOME and run the would-be remote script locally.
+At the tip of the branch: `tests/cli_test.sh` has 45 passing cases, `tests/sidebar_test.py` 4,
+`tests/coordinator_test.py` checks all guarded commands and the dispatch table, and
+`cargo test --offline` has 10 passing tests.
+
+`tests/cli_test.sh` prints `ok - …` per case and exits non-zero if any fail. It shadows external
+tools with exported bash functions (`ssh`, `limactl`, `tailscale`) because the CLI prepends
+Homebrew's bin dir to `PATH`; `expect_refused` clears the marker, requires a non-zero exit and
+asserts the expected validation message. `GWM_TEST_BIN=/path/to/go-with-me` runs the suite
+against another build (for example `main` to confirm the security tests fail there).
 
 ## Conventions for follow-up commits
 
 - Fix one finding per commit; put the `Review finding (…)` paragraph and the rationale in the
   commit body, and add the regression test in the same commit as the fix.
-- Keep CLI argument validation in the existing regex constants near `NAME_RE` (`go-with-me:88`)
-  and validate on the client before building any remote command; prefer base64 or positional
-  arguments over interpolation when a value must reach a remote script.
+- Keep CLI argument validation in the existing regex constants near `NAME_RE`
+  (`ACCOUNT_RE`, `ADDR_RE`, `MODEL_RE`, `TARGET_RE`) and validate on the client before building
+  any remote command or calling `ssh`/`scp`/`nc`; pass `--` before ssh destinations, and prefer
+  base64 or positional arguments over interpolation when a value must reach a remote script.
+- When adding a subcommand, update `coordinator/.claude/settings.json` (both `gwm` and
+  `go-with-me` names) and classify it in `tests/coordinator_test.py`; the test fails on
+  unclassified dispatch entries.
 - Keep the PR a commit collection: new work is appended as new commits, not folded into the
   existing ones.
 
