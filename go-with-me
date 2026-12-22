@@ -134,9 +134,16 @@ need_session() { sfield "$1" 1 >/dev/null || die "unknown session '$1' (gwm sess
 # Several gwm commands (and every machine's copy) write the same config files. Rewrites go through
 # a per-file kernel lock (flock on fd 9) and a unique temp file, so concurrent writers can't lose
 # each other's rows, and a crashed writer's lock is released by the kernel immediately.
-cfg_lock() {  # cfg_lock <file>: exclusive lock held until cfg_unlock
+FLOCK_PY='import fcntl,time
+end=time.time()+30
+while True:
+    try: fcntl.flock(9, fcntl.LOCK_EX|fcntl.LOCK_NB); break
+    except OSError:
+        if time.time()>end: raise SystemExit(1)
+        time.sleep(0.2)'
+cfg_lock() {  # cfg_lock <file>: exclusive lock held until cfg_unlock (30s deadline, then fail)
   exec 9>"$1.lock" || return 1
-  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || { exec 9>&-; return 1; }
+  python3 -c "$FLOCK_PY" || { exec 9>&-; return 1; }
 }
 cfg_unlock() { exec 9>&-; }   # one lock at a time: never nest cfg_lock calls
 rewrite_file() {  # rewrite_file <file> <awk program> [awk options…]: filter a config file atomically under its lock
@@ -575,13 +582,13 @@ sync_file_row() {  # sync_file_row <file> add|update <name> <line> | remove <nam
     # The remote copy is written under a kernel flock (fd 9) and a unique temp file, so two machines
     # syncing at once can't lose rows, and a failed write never replaces the file with a partial one.
     run_script "$h" "d=~/.config/go-with-me; [ -d \$d ] || exit 0; f=\$d/$file
-case $op in remove) [ -f \$f ] || exit 0 ;; *) [ -f \$f ] || : > \$f ;; esac
-exec 9>\$f.lock; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
+exec 9>\$f.lock; python3 -c '$FLOCK_PY' || exit 1
+case $op in remove) [ -f \$f ] || { exec 9>&-; exit 0; } ;; *) [ -f \$f ] || : > \$f ;; esac
 t=\$f.tmp.\$\$
 case $op in
   remove) awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$t ;;
   add) if awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f; then rm -f \$t; exec 9>&-; exit 0; fi
-       cp \$f \$t && printf %s $enc | base64 -d >> \$t ;;
+       awk '{print}' \$f > \$t && printf %s $enc | base64 -d >> \$t ;;
   update) awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$t && printf %s $enc | base64 -d >> \$t ;;
   *) rm -f \$t; exec 9>&-; exit 1 ;;
 esac
@@ -773,7 +780,7 @@ cmd_close() {
   else save_record "$h" "$n" claude default "~"; fi
   run_script "$h" "$(archive_cmd "$n"); tmux kill-session -t '=$PFX$n' 2>/dev/null" || true
   rewrite_file "$SESSIONS" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$n" || die "couldn't update $SESSIONS"
-  if meta_rows | awk -F'\t' -v n="$n" '$1==n{f=1} END{exit !f}'; then meta_remove "$n"; sync_file_row sessions.meta remove "$n"; fi
+  if meta_rows | awk -F'\t' -v n="$n" '$1==n{f=1} END{exit !f}'; then meta_remove "$n" || die "couldn't update $META"; sync_file_row sessions.meta remove "$n"; fi
   sync_session remove "$n"
   close_tab "$n"
   echo "$(c 32)✓$(c 0) Closed '$n' on $h."
@@ -946,14 +953,14 @@ cmd_vm() {
         hline="$(awk -F'|' -v n="$name" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$HOSTS")"
       else
         hline="$(printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)' "$name" "$ON" "$name" "$ON" "$cpus" "$mem")"
-        append_file "$HOSTS" "$hline" || die "couldn't write $HOSTS"
+        append_unique "$HOSTS" "$name" "$hline" || [ $? = 2 ] || die "couldn't write $HOSTS"
       fi
       sync_host add "$name" "$hline"
       if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
         sline="$(cmd_sync_line "$name")"
       else
         sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
-        append_file "$SESSIONS" "$sline" || die "couldn't write $SESSIONS"
+        append_unique "$SESSIONS" "$name" "$sline" || [ $? = 2 ] || die "couldn't write $SESSIONS"
       fi
       sync_session add "$name" "$sline"
       echo "Done. Added host + session '$name'. Sign Claude in inside it:  gwm login default --on $name"
@@ -1566,7 +1573,7 @@ cmd_add() {
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "name: letters, digits, - and _ only"
   [ "$n" = "$me" ] && die "'$n' is this machine's name — pick another"
   [ -n "$role" ] || role="$rmodel, ${rram}GB"
-  upsert_host "$n" "$t" "$role"
+  upsert_host "$n" "$t" "$role" || die "couldn't save '$n' to $HOSTS"
   echo "$(c 32)✓$(c 0) Saved as '$n' → $t"
 
   # 7. the other direction: it → this machine (for gwm on that machine, and its board)
@@ -1596,9 +1603,10 @@ cmd_add() {
     run_script_target "$t" '[ -e ~/go-with-me ] && [ ! -f ~/go-with-me/go-with-me ] && echo NOT_GWM' | grep -q NOT_GWM &&
       die "~/go-with-me on '$n' exists but isn't go-with-me — not overwriting it"
     run_script_target "$t" 'for f in hosts.conf sessions.conf sessions.meta self coordinator; do [ -f ~/.config/go-with-me/$f ] && cp ~/.config/go-with-me/$f ~/.config/go-with-me/$f.bak; done; true' >/dev/null 2>&1
+    local -a cfgfiles=("$HOSTS" "$SESSIONS")
+    [ -f "$META" ] && cfgfiles+=("$META")
     rsync -a --delete --exclude .DS_Store --exclude .git -e "ssh -o BatchMode=yes -o LogLevel=ERROR" "$DIR/" "$t:go-with-me/" &&
     run_script_target "$t" "mkdir -p ~/.config/go-with-me/accounts" &&
-    local -a cfgfiles=("$HOSTS" "$SESSIONS"); [ -f "$META" ] && cfgfiles+=("$META")
     scp -q -o BatchMode=yes "${cfgfiles[@]}" "$t:.config/go-with-me/" &&
     run_script_target "$t" "~/go-with-me/install.sh >/dev/null && echo $n > ~/.config/go-with-me/self && echo ok" | grep -q ok &&
       echo "$(c 32)✓$(c 0) go-with-me installed on '$n' (run gwm there)" || echo "$(c 33)•$(c 0) couldn't install go-with-me there — see docs/SETUP.md"
@@ -1637,7 +1645,10 @@ cmd_sync() { local h="$1"; need_host "$h"; local f ok=1
   # Fetch first, then take the lock only for the rename: never hold it across the SSH round trip.
   for f in hosts.conf sessions.conf sessions.meta; do
     if run_script "$h" "[ -f ~/.config/go-with-me/$f ] && cat ~/.config/go-with-me/$f" > "$CFG/$f.tmp.$$"; then
-      if cfg_lock "$CFG/$f"; then mv "$CFG/$f.tmp.$$" "$CFG/$f"; cfg_unlock "$CFG/$f"; else rm -f "$CFG/$f.tmp.$$"; ok=0; fi
+      if cfg_lock "$CFG/$f"; then
+        mv "$CFG/$f.tmp.$$" "$CFG/$f" || { rm -f "$CFG/$f.tmp.$$"; ok=0; }
+        cfg_unlock "$CFG/$f"
+      else rm -f "$CFG/$f.tmp.$$"; ok=0; fi
     else
       rm -f "$CFG/$f.tmp.$$"; [ "$f" = sessions.meta ] || ok=0
     fi
