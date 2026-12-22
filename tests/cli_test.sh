@@ -449,17 +449,35 @@ test_meta_syncs_with_update_to_other_machines() {
 test_archive_keeps_context_metadata() {
   setup
   gwm new arch-sess --on me --engine claude --account default --folder "~" --context proj >/dev/null 2>&1
+  printf 'arch-sess | proj | studio | ~/work\n' > "$TD/sessions.meta"   # machine and extra folders too
   tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
   export -f tmux
   gwm close arch-sess --yes >/dev/null 2>&1
   unset -f tmux
   local rec; rec="$(cat "$TD/home/.config/go-with-me/archive"/arch-sess-*.json 2>/dev/null)"
-  if grep -q '"context": "proj"' <<<"$rec"; then pass "archive records keep the context group"; else fail "archive record: $rec"; fi
+  if grep -q '"context": "proj"' <<<"$rec" && grep -q '"default_machine": "studio"' <<<"$rec" && grep -q '"extra_dirs": "~/work"' <<<"$rec"; then
+    pass "archive records keep context, machine and extra folders"
+  else fail "archive record: $rec"; fi
   tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
   export -f tmux
   gwm resume arch-sess >/dev/null 2>&1
   unset -f tmux
-  if grep -q '^arch-sess[[:space:]]*|[[:space:]]*proj' "$TD/sessions.meta"; then pass "resume restores the context group"; else fail "resume metadata: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  if grep -q '^arch-sess[[:space:]]*|[[:space:]]*proj[[:space:]]*|[[:space:]]*studio[[:space:]]*|[[:space:]]*~/work' "$TD/sessions.meta"; then
+    pass "resume restores context, machine and extra folders"
+  else fail "resume metadata: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  # A tampered record must be refused before it creates a session anywhere.
+  printf '%s\n' '{"name":"evil","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"","transcript":"","context":"bad ctx","default_machine":"-","extra_dirs":"-"}' \
+    > "$TD/home/.config/go-with-me/archive/evil-20260101-000000.json"
+  gwm resume evil >/dev/null 2>&1
+  if ! grep -q '^evil[[:space:]]*|' "$TD/sessions.conf"; then pass "resume refuses invalid metadata before creating the session"; else fail "resume created a session from an invalid record"; fi
+  # Null metadata from an old/hand-edited record must not become the literal string "None".
+  printf '%s\n' '{"name":"nullrec","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"","transcript":"","context":null,"default_machine":null,"extra_dirs":null}' \
+    > "$TD/home/.config/go-with-me/archive/nullrec-20260101-000000.json"
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm resume nullrec >/dev/null 2>&1
+  unset -f tmux
+  if ! grep -q 'None' "$TD/sessions.meta"; then pass "null archived metadata is treated as unset"; else fail "null metadata became a value: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
   teardown
 }
 

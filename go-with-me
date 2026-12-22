@@ -627,9 +627,15 @@ cmd_resume() {  # gwm resume <name>: bring back a closed session, reopening its 
   # A conversation id must not start with "-": `claude --resume <id>` would parse it as a flag
   # (e.g. --dangerously-skip-permissions) instead of a session id.
   if [ -n "$sid" ]; then [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"; fi
+  # Validate the archived metadata before cmd_new writes the session everywhere: a bad record
+  # must not leave an unstarted session behind.
+  rctx="${rctx:-main}"; rmach="${rmach:--}"; rdirs="${rdirs:--}"
+  [[ "$rctx" =~ $NAME_RE ]] || die "bad context group in the archive record"
+  { [ "$rmach" = - ] || [[ "$rmach" =~ $NAME_RE ]]; } || die "bad machine in the archive record"
+  { [ "$rdirs" = - ] || [[ "$rdirs" =~ $EXTRA_DIRS_RE ]]; } || die "bad extra folders in the archive record"
   GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "${a:-default}" --folder "${f:-~}" </dev/null >/dev/null || exit 1
-  if [ -n "$rctx" ] && { [ "$rctx" != main ] || [ "$rmach" != - ] || [ "$rdirs" != - ]; }; then
-    meta_set "$n" "$rctx" "${rmach:--}" "${rdirs:--}"
+  if [ "$rctx" != main ] || [ "$rmach" != - ] || [ "$rdirs" != - ]; then
+    meta_save "$n" "$rctx" "$rmach" "$rdirs" || die "couldn't restore '$n' metadata"
   fi
   if [ "$e" = claude ] && [ -n "$sid" ]; then start_detached "$n" "claude --resume $sid" || die "couldn't start '$n' on $h"
   else start_detached "$n" "true" || die "couldn't start '$n' on $h"; fi
@@ -831,7 +837,7 @@ for l in sys.stdin:
     if not l: continue
     try: r=json.loads(l)
     except ValueError: continue
-    print("\t".join(str(r.get(k,"")).replace("\t"," ") for k in ("name","host","engine","account","folder","title","closed","session_id","transcript","context","default_machine","extra_dirs")))'
+    print("\t".join(str(r.get(k) or "").replace("\t"," ").replace("\n"," ").replace("\r"," ") for k in ("name","host","engine","account","folder","title","closed","session_id","transcript","context","default_machine","extra_dirs")))'
 }
 cmd_archive() {
   local recs; recs="$(archive_records)"
