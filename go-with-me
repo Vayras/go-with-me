@@ -95,6 +95,9 @@ rows() {  # rows <file> <ncols>  → tab-separated, trimmed, comments skipped
 # Config values end up inside commands on other machines, so only safe characters are accepted.
 NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.:-]+$|^vm:[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+$'
 MODEL_RE='^[A-Za-z0-9][A-Za-z0-9._:/@-]*$'
+# An account label is also a directory name under ~/.config/go-with-me/accounts, so unlike a
+# session name it cannot be ".", ".." or "-" (it must start with a letter, digit or _).
+ACCOUNT_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
 hosts() {    # name target role
   rows "$HOSTS" 3 | while IFS=$'\t' read -r h t r; do
     if [[ "$h" =~ $NAME_RE ]] && [[ "$t" =~ $TARGET_RE ]]; then printf '%s\t%s\t%s\n' "$h" "$t" "$r"
@@ -105,7 +108,7 @@ sessions() { # name host engine account folder
   rows "$SESSIONS" 5 | while IFS=$'\t' read -r n h e a f; do
     [ -n "$f" ] || f="~"
     if [[ "$n" =~ $NAME_RE ]] && [ "$n" != coordinator ] && [[ "$h" =~ $NAME_RE ]] && [[ "$e" =~ $NAME_RE ]] \
-       && { [ "$a" = - ] || [[ "$a" =~ $NAME_RE ]]; } && [[ "$f" =~ $FOLDER_RE ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$e" "$a" "$f"
+       && { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } && [[ "$f" =~ $FOLDER_RE ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$e" "$a" "$f"
     elif [ -z "${GWM_QUIET:-}" ]; then echo "go-with-me: skipping session '$n' in sessions.conf (unsafe characters, or the reserved name 'coordinator')" >&2; fi
   done
 }
@@ -617,7 +620,7 @@ cmd_new() {
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "tab name: letters, digits, - and _ only"
   [ "$n" = coordinator ] && die "'coordinator' is reserved for the shared coordinator — pick another name"
   [[ "$f" =~ $FOLDER_RE ]] || die "folder: letters, digits, spaces and _ . / ~ - only"
-  { [ "$a" = - ] || [[ "$a" =~ $NAME_RE ]]; } || die "account: letters, digits, _ . - only"
+  { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   sfield "$n" 1 >/dev/null 2>&1 && die "a session called '$n' already exists"
   local line; line="$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$h" "$e" "$a" "$f")"
   printf '%s\n' "$line" >> "$SESSIONS"
@@ -757,7 +760,7 @@ for d in $HOME/.config/go-with-me/accounts/*/; do [ -d "$d" ] && printf "%-12s %
 }
 cmd_login() {
   local a; parse_on "$@"; a="${ARGS[0]:-}"; [ -n "$a" ] || die "usage: gwm login <account> [--on host]"
-  [[ "$a" =~ $NAME_RE ]] || die "account: letters, digits, _ . - only"
+  [[ "$a" =~ $ACCOUNT_RE ]] || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   if [ "$a" = default ]; then run_tty "$ON" "claude auth login"
   else run_tty "$ON" "mkdir -p $ACCT_DIR/$a && CLAUDE_CONFIG_DIR=$ACCT_DIR/$a claude auth login"; fi
 }

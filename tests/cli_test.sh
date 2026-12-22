@@ -67,6 +67,23 @@ test_login_rejects_injected_account() {
   teardown
 }
 
+test_account_names_must_be_a_safe_directory() {
+  setup
+  local a out rc
+  for a in . .. -; do
+    out="$(gwm login "$a" 2>&1)"; rc=$?
+    case "$rc:$out" in 0:*) fail "login accepted account '$a'" ;; *"account:"*) pass "login rejects account '$a'" ;; *) fail "login '$a' (rc=$rc, out=$out)" ;; esac
+  done
+  expect_refused "new rejects account '..'" "$TD/PWNED_ACCT" "account:" new extra --on me --engine claude --account .. --folder "~"
+  # sessions.conf rows with "." or ".." accounts are skipped like any other invalid row.
+  printf 'site | me | claude | .. | ~\nokay | me | claude | work.dev | ~\n' > "$TD/sessions.conf"
+  out="$(GWM_CONFIG="$TD" SHELL=/bin/bash "$BIN" sessions 2>&1)"
+  # The warning mentions "site" too, so look for a rendered table row, not just the word.
+  if ! grep -q '^site ' <<<"$out" && grep -q '^okay ' <<<"$out" && [[ "$out" == *"skipping session 'site'"* ]]; then pass "sessions skips a '..' account and keeps normal dotted accounts"
+  else fail "sessions account filtering: $out"; fi
+  teardown
+}
+
 test_model_commands_reject_injected_names() {
   setup
   local marker="$TD/PWNED_MODEL"
