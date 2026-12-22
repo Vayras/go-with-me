@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -281,7 +283,7 @@ impl JobHandle {
     fn attach(&self, mut child: std::process::Child) {
         if let Ok(mut guard) = self.child.lock() {
             if self.cancelled.load(Ordering::SeqCst) {
-                let _ = child.kill();
+                kill_child(&mut child);
             }
             *guard = Some(child);
         }
@@ -293,10 +295,22 @@ impl JobHandle {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(child) = guard.as_mut() {
-                let _ = child.kill();
+                kill_child(child);
             }
         }
     }
+}
+
+/// Kill a job child that was started in its own process group (`process_group(0)` below), so the
+/// signal also reaches its children — ssh, rsync, scp, tmux — instead of orphaning them while they
+/// hold the stdout/stderr pipes open. Falls back to the single-process kill if the group signal
+/// fails (for example for a child not spawned by run_job in a unit test).
+fn kill_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
 }
 
 /// Run a gwm command in the background, streaming its output lines to the UI.
@@ -305,7 +319,11 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
     let h = handle.clone();
     std::thread::spawn(move || {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let child = command(&refs).env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let mut cmd = command(&refs);
+        cmd.env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0); // own group, so cancel() kills the shell's ssh/rsync children too
+        let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -435,6 +453,39 @@ studio|H|23%|31/64G|qwen|-|40%\nstudio|M|qwen:latest|17.2\nstudio|S|work|3|1|✳
         h.attach(child); // production path: store + honour the earlier cancel
         let mut child = h.child.lock().unwrap().take().unwrap();
         assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn cancel_kills_the_whole_process_group_including_grandchildren() {
+        use std::io::BufRead;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().expect("shell printed the grandchild pid");
+        let h = JobHandle::new();
+        h.attach(child);
+        h.cancel();
+        let mut leader = h.child.lock().unwrap().take().unwrap();
+        let _ = leader.wait();
+        // The grandchild was signalled with the group; give it a moment to disappear (reaped by init).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(grandchild, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        assert!(!alive, "grandchild sleep {grandchild} survived cancellation of its job");
     }
 
     #[test]
