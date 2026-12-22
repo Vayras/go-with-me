@@ -790,7 +790,13 @@ cmd_vm() {
       echo "Installing tmux, git and Claude Code inside the VM…"
       run_script "$ON" "limactl shell --workdir / $name -- bash -lc 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux git curl >/dev/null && curl -fsSL https://claude.ai/install.sh | bash'"
       grep -q "^$name[[:space:]]*|" "$HOSTS" || printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)\n' "$name" "$ON" "$name" "$ON" "$cpus" "$mem" >> "$HOSTS"
-      grep -q "^$name[[:space:]]*|" "$SESSIONS" || printf '%-14s | %-10s | claude   | default  | ~\n' "$name" "$name" >> "$SESSIONS"
+      if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
+        sync_session add "$name" "$(cmd_sync_line "$name")"
+      else
+        local sline; sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
+        printf '%s\n' "$sline" >> "$SESSIONS"
+        sync_session add "$name" "$sline"
+      fi
       echo "Done. Added host + session '$name'. Sign Claude in inside it:  gwm login default --on $name"
       echo "Restart the hub to get its tab:  gwm kill && gwm" ;;
     *) die "usage: gwm vm create|list|start|stop|delete" ;;

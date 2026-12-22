@@ -128,6 +128,27 @@ test_sync_push_matches_session_name_exactly() {
   rm -rf "$td"
 }
 
+test_vm_create_pushes_new_session_to_other_machines() {
+  local td home; td="$(mktemp -d)"; home="$td/home"
+  mkdir -p "$home/.local/bin" "$home/.config/go-with-me" "$td/cfg"
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
+  printf 'site | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
+  echo me > "$td/cfg/self"
+  printf 'site | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
+  # Fake ssh runs the remote script locally; fake limactl accepts every subcommand.
+  printf '#!/bin/sh\nexec "$SHELL" -l -s\n' > "$home/.local/bin/ssh"
+  printf '#!/bin/sh\nexit 0\n' > "$home/.local/bin/limactl"
+  chmod +x "$home/.local/bin/ssh" "$home/.local/bin/limactl"
+  local out rc remote="$home/.config/go-with-me/sessions.conf"
+  out="$(HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash PATH="$home/.local/bin:$PATH" "$BIN" vm create devbox --on box --cpus 2 --memory 4 --disk 20 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'site | me | claude | default | ~' "$remote" && grep -q '^devbox[[:space:]]*|[[:space:]]*devbox[[:space:]]*|[[:space:]]*claude' "$remote"; then
+    pass "vm create pushes the new session to the other machines"
+  else
+    fail "vm create did not push the new session (rc=$rc) remote=[$(tr '\n' ';' < "$remote" 2>/dev/null)] out=$out"
+  fi
+  rm -rf "$td"
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
