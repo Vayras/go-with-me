@@ -4,8 +4,12 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Where `gwm` lives. Apps opened from Finder get a minimal PATH, so look in the usual places.
@@ -261,11 +265,111 @@ pub fn browser_up() -> bool {
     std::net::TcpStream::connect_timeout(&"127.0.0.1:9339".parse().unwrap(), Duration::from_millis(150)).is_ok()
 }
 
-/// Run a gwm command in the background, streaming its output lines to the UI.
-pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) {
+/// Handle to a background job's process, so closing a pending tab can stop the `gwm` command
+/// that is still creating its session.
+#[derive(Clone)]
+pub struct JobHandle {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    cancelled: Arc<AtomicBool>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl JobHandle {
+    fn new() -> Self {
+        Self {
+            child: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    fn finish(&self) {
+        let (lock, cv) = &*self.finished;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cv.notify_all();
+        }
+    }
+
+    /// Block until the worker thread has reaped the child (and sent JobDone). After cancel(),
+    /// this guarantees the killed `gwm` can no longer write config before cleanup runs.
+    pub fn wait_finished(&self) {
+        let (lock, cv) = &*self.finished;
+        if let Ok(mut done) = lock.lock() {
+            while !*done {
+                done = match cv.wait(done) {
+                    Ok(d) => d,
+                    Err(_) => return,
+                };
+            }
+        }
+    }
+
+    /// Store the spawned child. If cancel() was called before the worker thread got here, kill
+    /// the child immediately so the cancellation is never lost.
+    fn attach(&self, mut child: std::process::Child) {
+        if let Ok(mut guard) = self.child.lock() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                kill_child(&mut child);
+            }
+            *guard = Some(child);
+        }
+    }
+
+    /// Kill the job's process if it is still running. Safe to call after it has exited, and
+    /// safe to call before the worker thread has stored the child (the flag catches that case).
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                kill_child(child);
+            }
+        }
+    }
+}
+
+/// Kill a job child that was started in its own process group (`process_group(0)` below), so the
+/// signal also reaches its children — ssh, rsync, scp, tmux — instead of orphaning them while they
+/// hold the stdout/stderr pipes open. Falls back to the single-process kill if the group signal
+/// fails (for example for a child not spawned by run_job in a unit test).
+fn kill_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+/// Closing a pending tab kills the `gwm new` job, but cmd_new writes the session row before
+/// contacting the other machines, so a kill can land half-way through. Once the killed job has
+/// been reaped, remove any row it managed to write (locally and on machines it already reached)
+/// with `gwm close --yes`; if no row was written that command is a harmless failure.
+pub fn rollback_pending(name: String, handle: JobHandle) {
     std::thread::spawn(move || {
+        handle.wait_finished();
+        let args = ["close", name.as_str(), "--yes"];
+        let _ = command(&args).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    });
+}
+
+/// Run a gwm command in the background, streaming its output lines to the UI.
+pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) -> JobHandle {
+    let handle = JobHandle::new();
+    let h = handle.clone();
+    std::thread::spawn(move || {
+        struct FinishOnDrop(JobHandle);
+        impl Drop for FinishOnDrop {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        let _finish = FinishOnDrop(h.clone());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let child = command(&refs).env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let mut cmd = command(&refs);
+        cmd.env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0); // own group, so cancel() kills the shell's ssh/rsync children too
+        let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -290,8 +394,10 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
                 last
             })
         });
+        let out = child.stdout.take();
+        h.attach(child);
         let mut last = String::new();
-        if let Some(out) = child.stdout.take() {
+        if let Some(out) = out {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 let line = strip_ansi(&line);
                 if !line.trim().is_empty() {
@@ -301,12 +407,17 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
                 }
             }
         }
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        // Reap the process; cancelled inside the lock above or by the UI, it reports failure here.
+        let ok = match h.child.lock().ok().and_then(|mut guard| guard.take()) {
+            Some(mut child) => child.wait().map(|s| s.success()).unwrap_or(false),
+            None => false,
+        };
         let err_last = err.and_then(|h| h.join().ok()).unwrap_or_default();
         let summary = if ok || err_last.is_empty() { last } else { err_last };
         let _ = tx.send(Msg::JobDone(id, ok, summary));
         ctx.request_repaint();
     });
+    handle
 }
 
 pub fn strip_ansi(s: &str) -> String {
@@ -328,6 +439,9 @@ pub fn strip_ansi(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -365,5 +479,128 @@ studio|H|23%|31/64G|qwen|-|40%\nstudio|M|qwen:latest|17.2\nstudio|S|work|3|1|✳
     #[test]
     fn strips_ansi() {
         assert_eq!(strip_ansi("\u{1b}[32m✓\u{1b}[0m done"), "✓ done");
+    }
+
+    #[test]
+    fn job_handle_cancel_kills_the_child_and_is_idempotent() {
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let h = JobHandle::new();
+        *h.child.lock().unwrap() = Some(child);
+        h.cancel();
+        h.cancel(); // a second cancel after the process is gone must not panic or hang
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "killed child should not report success");
+    }
+
+    #[test]
+    fn job_handle_cancel_before_child_is_stored_still_kills_it() {
+        let h = JobHandle::new();
+        h.cancel(); // worker thread hasn't stored the child yet
+        assert!(h.cancelled.load(Ordering::SeqCst));
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        h.attach(child); // production path: store + honour the earlier cancel
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn wait_finished_returns_only_after_the_worker_marks_done() {
+        let h = JobHandle::new();
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            h2.finish();
+        });
+        let start = std::time::Instant::now();
+        h.wait_finished();
+        assert!(start.elapsed() >= Duration::from_millis(90), "wait_finished returned before finish()");
+        t.join().unwrap();
+        h.wait_finished(); // already done: must return immediately
+    }
+
+    #[test]
+    fn cancel_kills_the_whole_process_group_including_grandchildren() {
+        use std::io::BufRead;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().expect("shell printed the grandchild pid");
+        let h = JobHandle::new();
+        h.attach(child);
+        h.cancel();
+        let mut leader = h.child.lock().unwrap().take().unwrap();
+        let _ = leader.wait();
+        // The grandchild was signalled with the group; give it a moment to disappear (reaped by init).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(grandchild, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        assert!(!alive, "grandchild sleep {grandchild} survived cancellation of its job");
+    }
+
+    #[test]
+    fn cancel_then_rollback_removes_a_half_created_session_after_the_job_is_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("gwm-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = dir.join("started");
+        let closed = dir.join("closed");
+        let script = dir.join("fake-gwm");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  new) touch '{}'; sleep 30;;\n  close) printf '%s' \"$*\" > '{}';;\nesac\n",
+                started.display(),
+                closed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // No other test reads GWM (gwm_path); this test runs its own fake binary.
+        unsafe { std::env::set_var("GWM", &script) };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let handle = run_job(1, vec!["new".into(), "half".into()], tx, egui::Context::default());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "fake gwm new never started");
+        handle.cancel();
+        rollback_pending("half".into(), handle);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !closed.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { std::env::remove_var("GWM") };
+        let got = std::fs::read_to_string(&closed).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "close half --yes");
+    }
+
+    #[test]
+    fn job_handle_attach_without_cancel_keeps_child_running() {
+        let h = JobHandle::new();
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        h.attach(child);
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "attach must not kill an uncancelled child");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

@@ -116,6 +116,7 @@ pub struct App {
     ending: HashSet<String>,     // sessions being ended right now
     pending: Vec<Pending>,
     jobs: HashMap<u64, Job>,
+    job_handles: HashMap<u64, gwm::JobHandle>,
     next_job: u64,
     toasts: Vec<Toast>,
     font_size: f32,
@@ -146,6 +147,7 @@ impl App {
             ending: HashSet::new(),
             pending: Vec::new(),
             jobs: HashMap::new(),
+            job_handles: HashMap::new(),
             next_job: 1,
             toasts: Vec::new(),
             font_size: 13.0,
@@ -228,8 +230,20 @@ impl App {
         let id = self.next_job;
         self.next_job += 1;
         self.jobs.insert(id, Job { kind, title: title.into(), lines: Vec::new(), done: None });
-        gwm::run_job(id, args, self.tx.clone(), ctx.clone());
+        let handle = gwm::run_job(id, args, self.tx.clone(), ctx.clone());
+        self.job_handles.insert(id, handle);
         id
+    }
+
+    /// Stop a background job and forget it, so its late JobDone is ignored (no error toast).
+    /// Returns the handle so a caller that needs to clean up after the killed process can wait.
+    fn cancel_job(&mut self, id: u64) -> Option<gwm::JobHandle> {
+        self.jobs.remove(&id);
+        if let Some(h) = self.job_handles.remove(&id) {
+            h.cancel();
+            return Some(h);
+        }
+        None
     }
 
     fn toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -263,6 +277,7 @@ impl App {
                     }
                 }
                 Msg::JobDone(id, ok, last) => {
+                    self.job_handles.remove(&id);
                     let Some(j) = self.jobs.get_mut(&id) else { continue };
                     j.done = Some(ok);
                     let title = j.title.clone();
@@ -326,6 +341,19 @@ impl App {
                         let tab = self.tabs.remove(i); // disconnects; the session keeps running on its machine
                         // closing a failed pending session's tab discards it
                         self.pending.retain(|p| !(p.failed && p.form.name == tab.key));
+                        // closing a tab whose session is still being created stops that job and
+                        // drops its optimistic sidebar row, so nothing lingers or flashes later
+                        if let Some(job) = tab.pending {
+                            let pending_name = self.pending.iter()
+                                .find(|p| p.job == job && !p.failed)
+                                .map(|p| p.form.name.clone());
+                            if let Some(name) = pending_name {
+                                self.pending.retain(|p| p.job != job);
+                                if let Some(h) = self.cancel_job(job) {
+                                    gwm::rollback_pending(name, h);
+                                }
+                            }
+                        }
                         if self.active >= self.tabs.len() {
                             self.active = self.tabs.len().saturating_sub(1);
                         } else if i < self.active {
@@ -434,6 +462,51 @@ impl App {
     }
 
     /// Create a session optimistically: its row and tab appear now; gwm does the work in the background.
+    #[cfg(test)]
+    fn test_app_with_pending(tx: Sender<Msg>, rx: Receiver<Msg>, handle: gwm::JobHandle) -> Self {
+        let mut job_handles = HashMap::new();
+        job_handles.insert(1, handle);
+        Self {
+            state: State::default(),
+            peers: Vec::new(),
+            browser: false,
+            browser_pending: None,
+            tx,
+            rx,
+            tabs: vec![Tab { key: "half".into(), term: None, error: None, pending: Some(1) }],
+            active: 0,
+            sidebar: true,
+            collapsed: HashSet::new(),
+            palette: None,
+            dialog: None,
+            confirm_end: None,
+            ending: HashSet::new(),
+            pending: vec![Pending {
+                form: NewSession {
+                    machine: "me".into(),
+                    engine: "claude".into(),
+                    account: "default".into(),
+                    folder: "~".into(),
+                    name: "half".into(),
+                    name_edited: false,
+                    user: String::new(),
+                    more: false,
+                },
+                job: 1,
+                failed: false,
+            }],
+            jobs: HashMap::new(),
+            job_handles,
+            next_job: 2,
+            toasts: Vec::new(),
+            font_size: 13.0,
+            screenshot: None,
+            screenshot_done: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            actions: vec![Action::Close(0)],
+        }
+    }
+
     fn create_session(&mut self, ctx: &egui::Context, d: NewSession) {
         let is_peer = self.peers.iter().any(|p| p.dns == d.machine && p.saved_as.is_empty());
         let name = d.name.trim().to_owned();
@@ -660,7 +733,10 @@ impl App {
         // machines being set up right now (picked from the tailnet): shown as groups already
         let new_machines: Vec<String> = {
             let mut v: Vec<String> = self.pending.iter().map(|p| p.form.machine.clone()).filter(|m| !hosts.iter().any(|h| &h.name == m)).collect();
-            v.dedup();
+            // dedup only removes *adjacent* duplicates, so two pending sessions for the same
+            // not-yet-saved machine (interleaved with another) would render as two groups.
+            let mut seen = HashSet::new();
+            v.retain(|m| seen.insert(m.clone()));
             v
         };
         for m in &new_machines {
@@ -1509,5 +1585,54 @@ fn elide(s: &str, max: usize) -> String {
         String::new()
     } else {
         format!("{}…", s.chars().take(max - 1).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn closing_a_pending_tab_cancels_the_job_and_rolls_back_the_session() {
+        let _env = gwm::TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("gwm-app-close-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = dir.join("started");
+        let closed = dir.join("closed");
+        let script = dir.join("fake-gwm");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  new) touch '{}'; sleep 30;;\n  close) printf '%s' \"$*\" > '{}';;\nesac\n",
+                started.display(),
+                closed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("GWM", &script) };
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel();
+        let handle = gwm::run_job(1, vec!["new".into(), "half".into()], tx.clone(), ctx.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "fake gwm new never started");
+        let mut app = App::test_app_with_pending(tx, rx, handle);
+        app.run_actions(&ctx);
+        assert!(app.tabs.is_empty(), "closing the tab must remove it");
+        assert!(app.pending.is_empty(), "the optimistic sidebar row must be dropped");
+        assert!(app.job_handles.is_empty(), "the cancelled job handle must be forgotten");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { std::env::remove_var("GWM") };
+        let got = std::fs::read_to_string(&closed).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "close half --yes");
     }
 }

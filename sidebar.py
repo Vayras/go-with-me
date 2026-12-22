@@ -11,7 +11,7 @@ Layout, grouped by what belongs together:
 Click a line (or ↑/↓ + Enter) to jump; opening a stopped session starts it. Keys: n new · x close · r refresh · ? help.
 State comes from `gwm _data` (one shared, cached SSH sweep); tabs are driven with `zellij action`.
 """
-import curses, json, os, subprocess, sys, threading, time
+import curses, fcntl, json, math, os, subprocess, sys, threading, time
 
 GWM = sys.argv[1] if len(sys.argv) > 1 else "gwm"
 ICON = {"claude": "✻", "opencode": "◇", "shell": "$", "kimi": "◆", "codex": "◎", "gemini": "✦"}
@@ -32,6 +32,20 @@ def run(*args, timeout=30):
 
 
 # ---------------------------------------------------------------- data
+def to_int(v, default=0):
+    try:
+        return int(str(v).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_data():
     out = run(GWM, "_data", timeout=45)
     hosts, sessions, used, probe, me, coord = [], [], {}, {}, "", ""
@@ -62,7 +76,7 @@ def load_data():
                 d.setdefault("mlist", []).append((p[2].replace(":latest", ""), p[3], p[4] if len(p) > 4 else ""))
 
             elif kind == "S" and len(p) >= 6:
-                d["sessions"][p[2]] = {"idle": int(p[3] or 0), "att": int(p[4] or 0), "title": p[5]}
+                d["sessions"][p[2]] = {"idle": to_int(p[3]), "att": to_int(p[4]), "title": p[5]}
     with lock:
         state.update(self=me, coord=coord, hosts=hosts, sessions=sessions, used=used, probe=probe, ok=bool(hosts))
 
@@ -91,24 +105,38 @@ HUB = os.environ.get("ZELLIJ_SESSION_NAME", "")
 seen_running = None   # sessions that were running at the previous check (None = first look)
 
 
+_leader_fd = None
+
+
 def is_leader():
-    """Only one sidebar per hub keeps the tabs in step (every tab has its own sidebar)."""
+    """Only one sidebar per hub keeps the tabs in step (every tab has its own sidebar).
+
+    Leadership is an flock held for the lifetime of this process, written to a file that records
+    the owner's PID. The kernel drops the lock when the process exits (even on a crash), so a
+    stale PID can't block the hub and a recycled PID can't impersonate a live leader; and two
+    sidebars polling at startup can't both win the way the old read-then-write check could.
+    """
+    global _leader_fd
     if not HUB:
         return False
+    if _leader_fd is not None:
+        return True
     lock = os.path.join(CFG, f".sidebar-leader-{HUB}")
     try:
-        other = int(open(lock).read().strip() or 0)
-    except (OSError, ValueError):
-        other = 0
-    if other and other != os.getpid():
-        try:
-            os.kill(other, 0); return False            # another sidebar is in charge
-        except OSError:
-            pass                                        # it's gone: take over
-    try:
-        open(lock, "w").write(str(os.getpid()))
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
         return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False                                   # another sidebar is in charge
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    _leader_fd = fd
     return True
 
 
@@ -141,12 +169,21 @@ def sync_tabs():
 def poller():
     n = 0
     while True:
-        load_tabs()
+        try:
+            load_tabs()
+        except Exception:
+            pass                                 # a bad tab reply must not block data loading
         if n % 4 == 0:
-            load_data()
-            if is_leader():
+            data_ok = False
+            try:
+                load_data()
+                data_ok = True
+            except Exception:
+                pass
+            if data_ok:
                 try:
-                    sync_tabs()
+                    if is_leader():
+                        sync_tabs()
                 except Exception:
                     pass
         n += 1
@@ -183,9 +220,9 @@ def model_rows(mlist):
     """[(label, size)] biggest first; same-named models get their format (e.g. 'gguf') so they can be told apart."""
     names = [m[0] for m in mlist]
     out = []
-    for name, sz, fmt in sorted(mlist, key=lambda m: -float(m[1])):
+    for name, sz, fmt in sorted(mlist, key=lambda m: -to_float(m[1])):
         fmt = {"safetensors": "mlx"}.get(fmt, fmt)
-        out.append((name + (f" ·{fmt}" if names.count(name) > 1 and fmt else ""), float(sz)))
+        out.append((name + (f" ·{fmt}" if names.count(name) > 1 and fmt else ""), to_float(sz)))
     return out
 
 
@@ -209,7 +246,8 @@ def usage_rows(add, hp):
 def ram_pct(ram):
     try:
         used, tot = ram.rstrip("G").split("/")
-        return 100.0 * float(used) / float(tot)
+        p = 100.0 * float(used) / float(tot)
+        return p if math.isfinite(p) else None
     except Exception:
         return None
 
@@ -282,7 +320,7 @@ def build():
             mlist = hp.get("mlist") or []
             add()
             if mlist:
-                total = sum(float(m[1]) for m in mlist)
+                total = sum(to_float(m[1]) for m in mlist)
                 add([(3, f"models loaded · {len(mlist)}", "dim"), (-1, f"{total:.1f} GB", "dim")])
                 for name, sz in model_rows(mlist):
                     add([(5, name[:22], "normal"), (-1, f"{sz:.1f} GB", "dim")])

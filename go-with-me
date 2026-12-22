@@ -64,9 +64,22 @@ SCRIPT="$(readlink "$0" 2>/dev/null || echo "$0")"
 case "$SCRIPT" in /*) ;; *) SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$SCRIPT")";; esac
 DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
 ME="$DIR/go-with-me"
+die() { echo "go-with-me: $*" >&2; exit 1; }
 CFG="${GWM_CONFIG:-$HOME/.config/go-with-me}"
 if [ "${1:-}" = demo ]; then   # `gwm demo`: the real hub with pretend machines — no SSH, no logins, nothing real touched
-  export GWM_DEMO=1 GWM_HUB=gwm-demo GWM_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/go-with-me-demo.XXXXXX")"
+  # The demo only stubs reads/probes; anything that would touch real machines, the tailnet, the
+  # real Claude/ollama installs or ~/.config must not run with the demo's GWM_DEMO set.
+  case "${2:-open}" in
+    open|status|board|kill|sessions|hosts|attach|attach-coordinator|sidebar|_shell|_data|_startcmd) ;;
+    *) die "gwm demo only supports: open, status, board, kill, sessions, hosts" ;;
+  esac
+  # One fixed per-user directory instead of a fresh mktemp on every invocation: the hub's tabs and
+  # sidebar (and later `gwm demo` commands) inherit GWM_CONFIG and must keep reading it after this
+  # process execs zellij, and `gwm demo kill` removes the same directory when the demo is over.
+  _demo_tmp="${TMPDIR:-/tmp}"; _demo_dir="${_demo_tmp%/}/go-with-me-demo.${UID:-$(id -u)}"; unset _demo_tmp
+  if [ ! -d "$_demo_dir" ]; then mkdir -p -m 700 "$_demo_dir" || { echo "go-with-me: can't create $_demo_dir" >&2; exit 1; }; fi
+  if [ -L "$_demo_dir" ] || [ ! -O "$_demo_dir" ]; then echo "go-with-me: $_demo_dir is not a demo directory owned by you" >&2; exit 1; fi
+  export GWM_DEMO=1 GWM_HUB=gwm-demo GWM_CONFIG="$_demo_dir"; unset _demo_dir
   cp "$DIR/demo/hosts.conf" "$DIR/demo/sessions.conf" "$GWM_CONFIG/"; echo studio > "$GWM_CONFIG/self"
   CFG="$GWM_CONFIG"; shift; [ $# -gt 0 ] || set -- open   # `gwm demo status` etc. also work on the pretend data
 fi
@@ -76,7 +89,6 @@ ACCT_DIR='$HOME/.config/go-with-me/accounts'   # expanded on the target host
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
 
 c() { [ -t 1 ] && printf '\033[%sm' "$1" || true; }
-die() { echo "go-with-me: $*" >&2; exit 1; }
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 self_name() { [ -f "$SELF_FILE" ] && cat "$SELF_FILE" || true; }
 
@@ -87,7 +99,14 @@ rows() {  # rows <file> <ncols>  → tab-separated, trimmed, comments skipped
     {o=""; for(i=1;i<=n;i++){v=$i; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); o=o (i>1?"\t":"") v} print o}' "$1"
 }
 # Config values end up inside commands on other machines, so only safe characters are accepted.
-NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.:-]+$|^vm:[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+$'
+NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.:-]*$|^vm:[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_-]*$'
+MODEL_RE='^[A-Za-z0-9][A-Za-z0-9._:/@-]*$'
+# A target, user or address must not start with "-": OpenSSH would parse it as an option (for
+# example -oProxyCommand=…). ssh calls also pass "--" before the destination.
+ADDR_RE='^[A-Za-z0-9][A-Za-z0-9_.:-]*$'
+# An account label is also a directory name under ~/.config/go-with-me/accounts, so unlike a
+# session name it cannot be ".", ".." or "-" (it must start with a letter, digit or _).
+ACCOUNT_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
 hosts() {    # name target role
   rows "$HOSTS" 3 | while IFS=$'\t' read -r h t r; do
     if [[ "$h" =~ $NAME_RE ]] && [[ "$t" =~ $TARGET_RE ]]; then printf '%s\t%s\t%s\n' "$h" "$t" "$r"
@@ -98,7 +117,7 @@ sessions() { # name host engine account folder
   rows "$SESSIONS" 5 | while IFS=$'\t' read -r n h e a f; do
     [ -n "$f" ] || f="~"
     if [[ "$n" =~ $NAME_RE ]] && [ "$n" != coordinator ] && [[ "$h" =~ $NAME_RE ]] && [[ "$e" =~ $NAME_RE ]] \
-       && { [ "$a" = - ] || [[ "$a" =~ $NAME_RE ]]; } && [[ "$f" =~ $FOLDER_RE ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$e" "$a" "$f"
+       && { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } && [[ "$f" =~ $FOLDER_RE ]]; then printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$h" "$e" "$a" "$f"
     elif [ -z "${GWM_QUIET:-}" ]; then echo "go-with-me: skipping session '$n' in sessions.conf (unsafe characters, or the reserved name 'coordinator')" >&2; fi
   done
 }
@@ -127,7 +146,7 @@ $2" t; t="$(hfield "$h" 2)"
           run_script "$parent" "limactl shell --workdir / $vm -- bash -l -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then printf '%s\n' "$s" | env -u TMUX "${SHELL:-/bin/zsh}" -l -s
        else printf '%s\n' "$s" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=4 -o ServerAliveInterval=5 \
-              -o ServerAliveCountMax=2 -o LogLevel="${GWM_SSH_LOGLEVEL:-ERROR}" "$t" 'exec "$SHELL" -l -s'; fi ;;
+              -o ServerAliveCountMax=2 -o LogLevel="${GWM_SSH_LOGLEVEL:-ERROR}" -- "$t" 'exec "$SHELL" -l -s'; fi ;;
   esac
 }
 # run_tty <host> <command>   interactive (needs a terminal)
@@ -138,7 +157,7 @@ run_tty() {
           run_tty "$parent" "limactl shell --workdir / $vm -- bash -l -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then env -u TMUX -u TERM_SESSION_ID -u SHELL_SESSION_ID "${SHELL:-/bin/zsh}" -lc "$s"
        else ssh -t -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o LogLevel=ERROR \
-              "$t" "exec \"\$SHELL\" -lc \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
+              -- "$t" "exec \"\$SHELL\" -lc \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
   esac
 }
 # has_cmd <host> <program>: is it installed there? (checked by output — remote login shells don't pass exit codes back reliably)
@@ -146,7 +165,10 @@ has_cmd() { run_script "$1" "command -v $2 >/dev/null 2>&1 && echo GWM_FOUND" 2>
 # --on <host> option parsing (default: this machine)
 ON=""; ARGS=()
 parse_on() { ON="$(self_name)"; ARGS=(); while [ $# -gt 0 ]; do
-  case "$1" in --on) ON="$2"; shift 2;; *) ARGS+=("$1"); shift;; esac; done; need_host "$ON"; }
+  case "$1" in
+    --on) [ $# -ge 2 ] || die "--on needs a host name"; ON="$2"; shift 2;;
+    *) ARGS+=("$1"); shift;;
+  esac; done; need_host "$ON"; }
 
 # ---------- status ----------
 PROBE='
@@ -465,18 +487,20 @@ close_tab() {  # close the hub tab for <session>, if open
   [ -n "$id" ] && zellij --session "$HUBNAME" action close-tab-by-id "$id" >/dev/null 2>&1
   renumber_tabs
 }
-sync_session() {  # sync_session add <name> <line> | remove <name>: keep every machine's sessions.conf in step
-  local op="$1" n="$2" line="${3:-}" enc h t
+sync_file_row() {  # sync_file_row <file> add <name> <line> | remove <name>: keep every machine's copy in step
+  local file="$1" op="$2" n="$3" line="${4:-}" enc h t
   enc="$(printf '%s\n' "$line" | base64 | tr -d '\n')"
   while IFS=$'\t' read -r h t _; do
     is_local "$h" && continue; case "$t" in vm:*) continue;; esac
     if [ "$op" = add ]; then
-      run_script "$h" "f=~/.config/go-with-me/sessions.conf; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f || printf %s $enc | base64 -d >> \$f" >/dev/null 2>&1
+      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v==n{f=1} END{exit !f}' \$f || printf %s $enc | base64 -d >> \$f" >/dev/null 2>&1
     else
-      run_script "$h" "f=~/.config/go-with-me/sessions.conf; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$f.new && mv \$f.new \$f" >/dev/null 2>&1
+      run_script "$h" "f=~/.config/go-with-me/$file; [ -f \$f ] || exit 0; awk -F'|' -v n='$n' '{v=\$1; gsub(/^[[:space:]]+|[[:space:]]+\$/,\"\",v)} v!=n' \$f > \$f.new && mv \$f.new \$f" >/dev/null 2>&1
     fi || echo "$(c 33)•$(c 0) couldn't update '$h' (offline?) — it'll catch up next time you run gwm add or gwm sync there"
   done < <(hosts)
 }
+sync_session() { sync_file_row sessions.conf "$@"; }
+sync_host()    { sync_file_row hosts.conf "$@"; }
 start_detached() {  # start_detached <name> <program…>: start a saved session in the background running a program
   local n="$1" h; h="$(sfield "$n" 2)"
   START_PROG="unset $CLAUDE_MARKERS; $2; exec \$SHELL -l" START_DETACHED=1 run_script "$h" "$(START_PROG="unset $CLAUDE_MARKERS; $2; exec \$SHELL -l" START_DETACHED=1 start_cmd "$n")" >/dev/null 2>&1
@@ -484,16 +508,20 @@ start_detached() {  # start_detached <name> <program…>: start a saved session 
 }
 cmd_spawn() {  # gwm spawn <name> --on <machine> [--engine e] [--account a] [--folder f] [--prompt "first task"]
   local n="" h="" e="claude" a="default" f="~" prompt=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;;
-    --prompt) prompt="$2"; shift 2;; *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --on|--engine|--account|--folder|--prompt) [ $# -ge 2 ] || die "spawn: $1 needs a value";; esac
+    case "$1" in
+      --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;;
+      --prompt) prompt="$2"; shift 2;; *) n="$1"; shift;; esac
+  done
   [ -n "$n" ] && [ -n "$h" ] || die "usage: gwm spawn <name> --on <machine> [--engine claude] [--account a] [--folder f] [--prompt \"task\"]"
+  [[ "$e" =~ ^[A-Za-z0-9._-]+$ ]] || die "engine must be a program name like claude, opencode, kimi or shell"
   [ "$e" = claude ] || a="-"
   ensure_host "$h"; h="$ENSURED"
   sfield "$n" 1 >/dev/null 2>&1 || GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "$a" --folder "$f" </dev/null >/dev/null || exit 1
   local program="$e"
   [ "$e" = shell ] && program="true"
-  [ -n "$prompt" ] && [ "$e" = claude ] && program="claude \"\$(printf %s $(b64 "$prompt") | base64 -d)\""
+  [ -n "$prompt" ] && [ "$e" = claude ] && program="claude -- \"\$(printf %s $(b64 "$prompt") | base64 -d)\""
   start_detached "$n" "$program" || die "couldn't start '$n' on $h"
   if [ -n "$prompt" ] && [ "$e" != claude ] && [ "$e" != shell ]; then sleep 4; cmd_send "$n" "$prompt" >/dev/null; fi
   open_tab "$n" || true
@@ -505,7 +533,10 @@ cmd_resume() {  # gwm resume <name>: bring back a closed session, reopening its 
   local rec; rec="$(archive_records | awk -F'\t' -v n="$n" '$1==n' | sort -t$'\t' -k7 | tail -1)"
   [ -n "$rec" ] || die "no closed session called '$n' (see: gwm archive)"
   local h e a f sid; IFS=$'\037' read -r _ h e a f _ _ sid _ <<<"$(tr '\t' '\037' <<<"$rec")"
-  need_host "$h"; [[ "$sid" =~ ^[A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"
+  need_host "$h"
+  # A conversation id must not start with "-": `claude --resume <id>` would parse it as a flag
+  # (e.g. --dangerously-skip-permissions) instead of a session id.
+  if [ -n "$sid" ]; then [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"; fi
   GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "${a:-default}" --folder "${f:-~}" </dev/null >/dev/null || exit 1
   if [ "$e" = claude ] && [ -n "$sid" ]; then start_detached "$n" "claude --resume $sid" || die "couldn't start '$n' on $h"
   else start_detached "$n" "true" || die "couldn't start '$n' on $h"; fi
@@ -584,9 +615,12 @@ ask() {  # ask "Question" default  → reply (or default when not interactive)
   local q="$1" d="$2" r; if [ -t 0 ]; then printf '%s%s: ' "$q" "${d:+ [$d]}" >&2; read -r r; fi; echo "${r:-$d}"; }
 cmd_new() {
   local n="" h="" e="" a="" f="" u=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;; --user) u="$2"; shift 2;;
-    *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --on|--engine|--account|--folder|--user) [ $# -ge 2 ] || die "new: $1 needs a value";; esac
+    case "$1" in
+      --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;; --user) u="$2"; shift 2;;
+      *) n="$1"; shift;; esac
+  done
   echo "$(c 1)New session$(c 0) — a new tab running on one of your machines"
   if [ -z "$h" ]; then
     echo "Machines: $(hosts | cut -f1 | paste -sd' ' - | sed 's/ /, /g')"
@@ -606,7 +640,7 @@ cmd_new() {
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "tab name: letters, digits, - and _ only"
   [ "$n" = coordinator ] && die "'coordinator' is reserved for the shared coordinator — pick another name"
   [[ "$f" =~ $FOLDER_RE ]] || die "folder: letters, digits, spaces and _ . / ~ - only"
-  { [ "$a" = - ] || [[ "$a" =~ $NAME_RE ]]; } || die "account: letters, digits, _ . - only"
+  { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   sfield "$n" 1 >/dev/null 2>&1 && die "a session called '$n' already exists"
   local line; line="$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$h" "$e" "$a" "$f")"
   printf '%s\n' "$line" >> "$SESSIONS"
@@ -641,18 +675,21 @@ cmd_close() {
   echo "$(c 32)✓$(c 0) Closed '$n' on $h."
 }
 cmd_peek() { local n="$1" k="${2:-40}"; need_session "$n"
+  [[ "$k" =~ ^[0-9]+$ ]] || die "lines must be a non-negative number"
   run_script "$(sfield "$n" 2)" "tmux capture-pane -p -J -t '=$PFX$n:' -S -$k 2>/dev/null | awk 'NF{p=NR} {l[NR]=\$0} END{for(i=1;i<=p;i++) print l[i]}' || echo '(session $n is not running)'"; }
 cmd_send() { local n="$1"; shift; need_session "$n"
   run_script "$(sfield "$n" 2)" "printf %s $(b64 "$*") | base64 -d | tmux load-buffer -b gwm - && tmux paste-buffer -d -b gwm -t '=$PFX$n:' && sleep 0.3 && tmux send-keys -t '=$PFX$n:' Enter && echo 'sent to $n'"; }
 history_run() {  # history_run <host> <name> <lines|-1> <folder> <config-dir> [transcript]
-  run_script "$1" "python3 -c \"\$(printf %s $(base64 < "$DIR/history.py" | tr -d '\n') | base64 -d)\" '$2' '$3' $(qfolder "$4") \"$5\" \"${6:-}\""
+  run_script "$1" "python3 -c \"\$(printf %s $(base64 < "$DIR/history.py" | tr -d '\n') | base64 -d)\" '$2' '$3' $(qfolder "$4") \"$5\" \"\$(printf %s $(b64 "${6:-}") | base64 -d)\""
 }
 acct_dir() { if [ -n "${1:-}" ] && [ "$1" != default ] && [ "$1" != - ]; then echo "\$HOME/.config/go-with-me/accounts/$1"; else echo "\$HOME/.claude"; fi; }
 cmd_history() {  # gwm history <session>|--all [lines]: the session's Claude conversation, from the machine it runs on
   local n="${1:-}" k="${2:-40}"; [ -n "$n" ] || die "usage: gwm history <session>|--all [lines]"
+  [[ "$k" =~ ^[0-9]+$ ]] || die "lines must be a non-negative number"
   if [ "$n" = --all ]; then
     sessions | awk -F'\t' '$3=="claude"{print $1}' | while read -r x; do cmd_history "$x" "$k"; echo; echo "────────"; done; return
   fi
+  [[ "$n" =~ $NAME_RE ]] || die "unknown session '$n' (gwm sessions · gwm archive)"
   if ! sfield "$n" 1 >/dev/null 2>&1; then   # closed? use its archive record
     local rec; rec="$(archive_records | awk -F'\t' -v n="$n" '$1==n' | sort -t$'\t' -k7 | tail -1)"
     [ -n "$rec" ] || die "unknown session '$n' (gwm sessions · gwm archive)"
@@ -743,15 +780,33 @@ for d in $HOME/.config/go-with-me/accounts/*/; do [ -d "$d" ] && printf "%-12s %
 }
 cmd_login() {
   local a; parse_on "$@"; a="${ARGS[0]:-}"; [ -n "$a" ] || die "usage: gwm login <account> [--on host]"
+  [[ "$a" =~ $ACCOUNT_RE ]] || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   if [ "$a" = default ]; then run_tty "$ON" "claude auth login"
   else run_tty "$ON" "mkdir -p $ACCT_DIR/$a && CLAUDE_CONFIG_DIR=$ACCT_DIR/$a claude auth login"; fi
 }
 
 # ---------- VMs ----------
 cmd_vm() {
-  local sub="${1:-list}"; shift || true; parse_on "$@"; local name="${ARGS[0]:-}" yes=""
-  for x in "${ARGS[@]:-}"; do [ "$x" = --yes ] && yes=1; done
-  [ -z "$name" ] || [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "VM name: letters, digits, - and _ only"
+  local sub="${1:-list}"; shift || true; parse_on "$@"
+  local rest=() x name yes=""
+  for x in "${ARGS[@]:-}"; do
+    if [ "$x" = --yes ]; then yes=1; else rest+=("$x"); fi
+  done
+  name="${rest[0]:-}"
+  [ -z "$name" ] || [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "VM name: letters, digits, - and _ only, starting with a letter or digit"
+  local cpus=4 mem=8 disk=60 i=1 opt val
+  if [ "$sub" = create ]; then
+    [ -n "$name" ] || die "usage: gwm vm create <name> [--on host] [--cpus N] [--memory GB] [--disk GB]"
+    while [ $i -lt ${#rest[@]} ]; do
+      opt="${rest[$i]}"
+      case "$opt" in --cpus|--memory|--disk) ;; *) die "vm create: unknown option '$opt'" ;; esac
+      [ $((i + 1)) -lt ${#rest[@]} ] || die "vm create: $opt needs a number"
+      val="${rest[$((i + 1))]}"
+      [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "vm create: $opt must be a positive whole number"
+      case "$opt" in --cpus) cpus="$val";; --memory) mem="$val";; --disk) disk="$val";; esac
+      i=$((i + 2))
+    done
+  fi
   has_cmd "$ON" limactl || die "Lima isn't installed on $ON (run there: brew install lima)"
   case "$sub" in
     list)  run_script "$ON" "limactl list" ;;
@@ -762,20 +817,32 @@ cmd_vm() {
         printf "Delete VM '%s' on %s and everything inside it? [y/N] " "$name" "$ON"; read -r r; case "$r" in y|Y|yes) ;; *) echo Cancelled.; return;; esac
       fi
       run_script "$ON" "limactl delete --force $name" && {
+        local sn
+        while IFS=$'\t' read -r sn _; do [ -n "$sn" ] && sync_session remove "$sn"; done < <(sessions | awk -F'\t' -v n="$name" '$2==n')
         awk -F'|' -v n="$name" '{v=$1; t=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",t)} !(v==n && t ~ /^vm:/)' "$HOSTS" > "$HOSTS.new" && mv "$HOSTS.new" "$HOSTS"
         awk -F'|' -v n="$name" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
+        sync_host remove "$name"
         echo "Deleted VM $name and removed it from your config."; } ;;
     create)
-      [ -n "$name" ] || die "usage: gwm vm create <name> [--on host] [--cpus N] [--memory GB] [--disk GB]"
-      local cpus=4 mem=8 disk=60 i=1
-      while [ $i -lt ${#ARGS[@]} ]; do case "${ARGS[$i]}" in
-        --cpus) cpus="${ARGS[$((i+1))]}";; --memory) mem="${ARGS[$((i+1))]}";; --disk) disk="${ARGS[$((i+1))]}";; esac; i=$((i+2)); done
       echo "Creating Linux VM '$name' on $ON ($cpus CPUs, ${mem}GB RAM, ${disk}GB disk). First time downloads Ubuntu (~600MB)…"
       run_script "$ON" "limactl create --name=$name --cpus=$cpus --memory=$mem --disk=$disk --tty=false template:default && limactl start $name" || die "VM creation failed"
       echo "Installing tmux, git and Claude Code inside the VM…"
       run_script "$ON" "limactl shell --workdir / $name -- bash -lc 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux git curl >/dev/null && curl -fsSL https://claude.ai/install.sh | bash'"
-      grep -q "^$name[[:space:]]*|" "$HOSTS" || printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)\n' "$name" "$ON" "$name" "$ON" "$cpus" "$mem" >> "$HOSTS"
-      grep -q "^$name[[:space:]]*|" "$SESSIONS" || printf '%-14s | %-10s | claude   | default  | ~\n' "$name" "$name" >> "$SESSIONS"
+      local hline sline
+      if grep -q "^$name[[:space:]]*|" "$HOSTS"; then
+        hline="$(awk -F'|' -v n="$name" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$HOSTS")"
+      else
+        hline="$(printf '%-12s | vm:%s/%s | Linux VM on %s (%s CPU, %sGB)' "$name" "$ON" "$name" "$ON" "$cpus" "$mem")"
+        printf '%s\n' "$hline" >> "$HOSTS"
+      fi
+      sync_host add "$name" "$hline"
+      if grep -q "^$name[[:space:]]*|" "$SESSIONS"; then
+        sline="$(cmd_sync_line "$name")"
+      else
+        sline="$(printf '%-14s | %-10s | claude   | default  | ~' "$name" "$name")"
+        printf '%s\n' "$sline" >> "$SESSIONS"
+      fi
+      sync_session add "$name" "$sline"
       echo "Done. Added host + session '$name'. Sign Claude in inside it:  gwm login default --on $name"
       echo "Restart the hub to get its tab:  gwm kill && gwm" ;;
     *) die "usage: gwm vm create|list|start|stop|delete" ;;
@@ -792,6 +859,7 @@ for m in json.load(sys.stdin).get(\"models\", []):
 elif command -v ollama >/dev/null; then echo "INSTALLED"; ollama list; echo; echo "LOADED IN MEMORY"; ollama ps
 else echo "no local model server (oMLX: brew tap jundot/omlx https://github.com/jundot/omlx && brew install jundot/omlx/omlx && omlx start)"; fi'; }
 cmd_pull() { parse_on "$@"; local m="${ARGS[0]:-}"; [ -n "$m" ] || die "usage: gwm pull <model> [--on host]"
+  [[ "$m" =~ $MODEL_RE ]] || die "model name: letters, digits and . _ : / @ - only"
   case "$m" in
     */*) run_tty "$ON" "py=/opt/homebrew/opt/omlx/libexec/bin/python; [ -x \$py ] || { echo 'oMLX not installed'; exit 1; }
 \$py -c 'import sys, os; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], local_dir=os.path.expanduser(\"~/.omlx/models/\") + sys.argv[1].split(\"/\")[-1]))' '$m'" ;;
@@ -799,7 +867,14 @@ cmd_pull() { parse_on "$@"; local m="${ARGS[0]:-}"; [ -n "$m" ] || die "usage: g
   esac; }
 cmd_opencode_setup() {
   parse_on "$@"; local model="" i=0
-  while [ $i -lt ${#ARGS[@]} ]; do [ "${ARGS[$i]}" = --model ] && model="${ARGS[$((i+1))]}"; i=$((i+1)); done
+  while [ $i -lt ${#ARGS[@]} ]; do
+    if [ "${ARGS[$i]}" = --model ]; then
+      [ $((i + 1)) -lt ${#ARGS[@]} ] || die "opencode-setup: --model needs a model name"
+      model="${ARGS[$((i+1))]}"
+    fi
+    i=$((i+1))
+  done
+  [ -z "$model" ] || [[ "$model" =~ $MODEL_RE ]] || die "model name: letters, digits and . _ : / @ - only"
   run_script "$ON" "
 f=\$HOME/.config/opencode/opencode.json; mkdir -p \$(dirname \$f); [ -f \$f ] && cp \$f \$f.bak
 t=\$(mktemp); srv=ollama; k=\$(cat ~/.omlx/api_key 2>/dev/null); A=(); [ -n \"\$k\" ] && A=(-H \"Authorization: Bearer \$k\")
@@ -948,7 +1023,7 @@ pipe_host() {  # pipe_host <host> <sh script>: run it on a host with stdin/stdou
     vm:*) local parent="${t#vm:}"; parent="${parent%%/*}"; local vm="${t#*/}"
           pipe_host "$parent" "limactl shell --workdir / $vm -- sh -c \"\$(printf %s $(b64 "$s") | base64 -d)\"" ;;
     *) if is_local "$h"; then sh -c "$s"
-       else ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o LogLevel=ERROR "$t" \
+       else ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o LogLevel=ERROR -- "$t" \
               "sh -c \"\$(printf %s $(b64 "$s") | base64 -d)\""; fi ;;
   esac
 }
@@ -1086,7 +1161,7 @@ cmd_chrome_tunnel() {  # (runs in the background) keep <host>'s 127.0.0.1:PORT p
   local h="$1" t wait=5 p up; t="$(hfield "$h" 2)"
   while chrome_up; do
     ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o ConnectTimeout=5 \
-        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -R "127.0.0.1:$CHROME_PORT:127.0.0.1:$CHROME_PORT" "$t" & p=$!
+        -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -R "127.0.0.1:$CHROME_PORT:127.0.0.1:$CHROME_PORT" -- "$t" & p=$!
     up=0; while kill -0 "$p" 2>/dev/null && chrome_up; do sleep 5; up=$((up+5)); done
     kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
     if [ "$up" -gt 30 ]; then wait=5; elif [ "$wait" -lt 60 ]; then wait=$((wait * 2)); fi   # offline / port taken: back off
@@ -1244,7 +1319,10 @@ import sys, json
 d = json.load(sys.stdin)
 for p in (d.get("Peer") or {}).values():
     name = p.get("DNSName", "").rstrip(".")
-    if name: print(f"{name}\tTailscale · {p.get(\"OS\",\"?\")} · {\"online\" if p.get(\"Online\") else \"offline\"}")' 2>/dev/null
+    if name:
+        os_ = p.get("OS", "?")
+        state = "online" if p.get("Online") else "offline"
+        print(f"{name}\tTailscale · {os_} · {state}")' 2>/dev/null
   local mine; mine="$(scutil --get LocalHostName 2>/dev/null)"
   perl -e 'alarm 3; exec @ARGV' dns-sd -B _ssh._tcp local. 2>/dev/null | awk 'NR>4 && $2=="Add" {$1=$2=$3=$4=$5=$6=""; sub(/^ +/,""); print}' | sort -u |
   while IFS= read -r inst; do
@@ -1254,10 +1332,14 @@ for p in (d.get("Peer") or {}).values():
 }
 cmd_add() {
   local n="" addr="" user="" role="" yes="" via=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --address) addr="$2"; shift 2;; --user) user="$2"; shift 2;; --role) role="$2"; shift 2;; -y|--yes) yes=1; shift;;
-    --via) via="$2"; shift 2;;
-    *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --address|--user|--role|--via) [ $# -ge 2 ] || die "add: $1 needs a value";; esac
+    case "$1" in
+      --address) addr="$2"; shift 2;; --user) user="$2"; shift 2;; --role) role="$2"; shift 2;; -y|--yes) yes=1; shift;;
+      --via) via="$2"; shift 2;;
+      *) n="$1"; shift;; esac
+  done
+  [ -z "$user" ] || [[ "$user" =~ $ACCOUNT_RE ]] || die "user: letters, digits, _ . - only, starting with a letter, digit or _"
   [ -n "$(self_name)" ] || die "run 'gwm init' on this machine first"
   local me mytarget; me="$(self_name)"; mytarget="$(hfield "$me" 2)"
   echo "$(c 1)Add a machine to go-with-me$(c 0)"
@@ -1294,6 +1376,7 @@ cmd_add() {
   fi
   [ -n "$addr" ] || die "no address given"
   addr="${addr#*@}"
+  [[ "$addr" =~ $ADDR_RE ]] || die "address: a host name or IP address (letters, digits and _ . : - only, not starting with -)"
 
   # 2. can we reach it at all?
   if ! nc -z -G 4 "$addr" 22 >/dev/null 2>&1; then
@@ -1310,8 +1393,9 @@ cmd_add() {
   # 3. which user?
   [ -n "$user" ] || { [ -n "$yes" ] && user="$(whoami)"; } || true
   [ -n "$user" ] || user="$(ask "Your username on that Mac (run 'whoami' there if unsure)" "$(whoami)")"
+  [[ "$user" =~ $ACCOUNT_RE ]] || die "user: letters, digits, _ . - only, starting with a letter, digit or _"
   local t="$user@$addr"
-  local sshq=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR)
+  local sshq=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR --)
 
   # 4. log in. Tailscale SSH: no keys — Tailscale vouches for you. Remote Login: copy this Mac's key once.
   if [ "$via" = tailscale ]; then
@@ -1368,7 +1452,7 @@ cmd_add() {
   local rkey=""
   if [ "$via" = tailscale ]; then
     case "$mytarget" in *.ts.net|*@100.*) ;; *) echo "$(c 33)•$(c 0) This Mac is saved as $mytarget — run $(c 1)gwm tailscale$(c 0) here so '$n' can reach it over Tailscale too";; esac
-    run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok &&
+    run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok &&
       echo "$(c 32)✓$(c 0) '$n' can reach this Mac too" || echo "$(c 33)•$(c 0) '$n' can't reach this Mac yet — run gwm tailscale here (it turns on Tailscale SSH)"
   else
     rkey="$(run_script_target "$t" '[ -f ~/.ssh/id_ed25519.pub ] || ssh-keygen -q -t ed25519 -N "" -C "go-with-me@'"$n"'" -f ~/.ssh/id_ed25519; cat ~/.ssh/id_ed25519.pub')"
@@ -1379,7 +1463,7 @@ cmd_add() {
   if [ -n "$rkey" ]; then
     mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
     grep -qF "$rkey" "$HOME/.ssh/authorized_keys" || echo "$rkey" >> "$HOME/.ssh/authorized_keys"
-    if run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok; then
+    if run_script_target "$t" "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- $mytarget true && echo back-ok" 2>/dev/null | grep -q back-ok; then
       echo "$(c 32)✓$(c 0) '$n' can reach this Mac too"
     else
       echo "$(c 33)•$(c 0) '$n' can't reach this Mac yet — turn on Remote Login here (System Settings → General → Sharing)"
@@ -1413,7 +1497,7 @@ cmd_add() {
   echo; echo "Done — '$n' is on your board.  gwm status  ·  gwm  ·  gwm open $n"
 }
 run_script_target() {  # like run_script, but for a raw user@address that isn't saved yet
-  printf '%s\n%s\n' "$PATHFIX" "$2" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR "$1" 'exec "$SHELL" -l -s'
+  printf '%s\n%s\n' "$PATHFIX" "$2" | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=6 -o LogLevel=ERROR -- "$1" 'exec "$SHELL" -l -s'
 }
 cmd_remove() {
   local n="${1:-}"; [ -n "$n" ] || die "usage: gwm remove <machine>"; need_host "$n"
@@ -1421,6 +1505,9 @@ cmd_remove() {
   awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$HOSTS" > "$HOSTS.new" && mv "$HOSTS.new" "$HOSTS"
   awk -F'|' -v n="$n" '{v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
   echo "$(c 32)✓$(c 0) Removed '$n' and its sessions from this machine's config (nothing on '$n' was changed)."
+}
+cmd_sync_line() {  # cmd_sync_line <session>: its own line from sessions.conf (exact name, not a regex)
+  awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$SESSIONS"
 }
 cmd_sync() { local h="$1"; need_host "$h"
   for f in hosts.conf sessions.conf; do run_script "$h" "cat ~/.config/go-with-me/$f" > "$CFG/$f.new" && mv "$CFG/$f.new" "$CFG/$f"; done
@@ -1431,7 +1518,9 @@ if [ -z "${GWM_QUIET:-}" ] && [ -f "$HOSTS" ] && [ -f "$SESSIONS" ]; then hosts 
 export GWM_QUIET=1
 case "${1:-open}" in
   open) if [ $# -ge 2 ]; then cmd_open_session "$2"; else cmd_open; fi ;;  board) cmd_board ;;  status) print_table ;;
-  kill) zellij kill-session "$HUBNAME" >/dev/null 2>&1; zellij delete-session "$HUBNAME" >/dev/null 2>&1; echo "Hub closed. Sessions keep running on their machines." ;;
+  kill) zellij kill-session "$HUBNAME" >/dev/null 2>&1; zellij delete-session "$HUBNAME" >/dev/null 2>&1
+        if [ -n "${GWM_DEMO:-}" ] && [ "$(basename "$CFG")" = "go-with-me-demo.${UID:-$(id -u)}" ]; then rm -rf -- "$CFG"; echo "Demo hub closed; its temporary config was removed."
+        else echo "Hub closed. Sessions keep running on their machines."; fi ;;
   who) cmd_who ;;
   attach-coordinator) cmd_attach_coordinator ;;
   coordinator) shift; cmd_coordinator "$@" ;;
@@ -1449,7 +1538,7 @@ case "${1:-open}" in
   tailnet) cmd_tailnet ;;  _tailnet) cmd_tailnet_data ;;
   share)   shift; cmd_share "$@" ;;
   chrome)  shift; cmd_chrome "$@" ;;
-  _chrome-tunnel) need_host "$2"; cmd_chrome_tunnel "$2" ;;
+  _chrome-tunnel) [ $# -ge 2 ] || die "usage: gwm _chrome-tunnel <host>"; need_host "$2"; cmd_chrome_tunnel "$2" ;;
   run)     [ $# -ge 3 ] || die "usage: gwm run <host> <command>"; shift; cmd_run "$@" ;;
   doctor) cmd_doctor ;;
   accounts) shift; cmd_accounts "$@" ;;  login) shift; cmd_login "$@" ;;
@@ -1458,7 +1547,7 @@ case "${1:-open}" in
   discover) discover ;;
   _data) cmd_data ;;
   pick) cmd_pick ;;
-  _startcmd) need_session "$2"; start_cmd "$2" ;;
+  _startcmd) [ $# -ge 2 ] || die "usage: gwm _startcmd <session>"; need_session "$2"; start_cmd "$2" ;;
   _shell) unset $CLAUDE_MARKERS; [ "${2:-}" = coordinator ] && printf '\033[38;5;209;1m✻ coordinator\033[0;2m — a terminal that can see every machine. Type \033[0;1mclaude\033[0;2m to ask it to summarise or delegate\n  (it reads coordinator/CLAUDE.md), or use gwm status · gwm peek · gwm send yourself.\033[0m\n\n'
           exec "${SHELL:-/bin/zsh}" -l ;;
   sidebar) exec python3 "$DIR/sidebar.py" "$ME" ;;
@@ -1466,7 +1555,7 @@ case "${1:-open}" in
   keys) shift; cmd_keys "$@" ;;
   web) shift; cmd_web "$@" ;;
   init) cmd_init "${2:-}" ;;  add) shift; cmd_add "$@" ;;  remove) [ $# -ge 2 ] || die "usage: gwm remove <machine>"; cmd_remove "$2" ;;  sync) [ $# -ge 2 ] || die "usage: gwm sync <host> | gwm sync --push"
-        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(grep -E "^[[:space:]]*$n[[:space:]]*\|" "$SESSIONS" | head -1)"; done < <(sessions); echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
+        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(cmd_sync_line "$n")"; done < <(sessions); echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
         else cmd_sync "$2"; fi ;;
   edit) ${EDITOR:-nano} "$HOSTS" "$SESSIONS" ;;
   -h|--help|help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$ME" ;;

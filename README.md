@@ -192,7 +192,7 @@ The pieces of go-with-me exist elsewhere; the combination is what's different. W
 
 ## Security notes
 
-- **The coordinator reads every Claude chat** on every machine and account (including work accounts) by default, and it can run commands everywhere. Text it reads could try to steer it (prompt injection), so `coordinator/.claude/settings.json` makes Claude **always ask you** before `gwm run`, `gwm send`, `ssh`, or anything that creates, closes or deletes. Keep it that way, and avoid auto mode in the coordinator.
+- **The coordinator reads every Claude chat** on every machine and account (including work accounts) by default, and it can run commands everywhere. Text it reads could try to steer it (prompt injection), so `coordinator/.claude/settings.json` makes Claude **always ask you** before `gwm run`, `gwm send`, `ssh`, or anything that creates, closes or deletes. Keep it that way, and avoid auto mode in the coordinator. The rules match the literal `gwm …` / `go-with-me …` command prefix, so a path-qualified call such as `../go-with-me run …` or `/opt/homebrew/bin/gwm …` does not match them — the ask list is a guard rail for a well-behaved coordinator, not a sandbox against one steering around it.
 - `gwm send` / `gwm run` execute on your machines over SSH. Treat the coordinator like any agent with shell access.
 - Lima VMs mount your home folder **read-only** by default, which makes them good sandboxes.
 - Check your employer's policy before joining work machines or work accounts.
