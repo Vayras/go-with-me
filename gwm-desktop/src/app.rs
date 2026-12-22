@@ -236,11 +236,14 @@ impl App {
     }
 
     /// Stop a background job and forget it, so its late JobDone is ignored (no error toast).
-    fn cancel_job(&mut self, id: u64) {
+    /// Returns the handle so a caller that needs to clean up after the killed process can wait.
+    fn cancel_job(&mut self, id: u64) -> Option<gwm::JobHandle> {
         self.jobs.remove(&id);
         if let Some(h) = self.job_handles.remove(&id) {
             h.cancel();
+            return Some(h);
         }
+        None
     }
 
     fn toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -341,9 +344,14 @@ impl App {
                         // closing a tab whose session is still being created stops that job and
                         // drops its optimistic sidebar row, so nothing lingers or flashes later
                         if let Some(job) = tab.pending {
-                            if self.pending.iter().any(|p| p.job == job && !p.failed) {
-                                self.cancel_job(job);
+                            let pending_name = self.pending.iter()
+                                .find(|p| p.job == job && !p.failed)
+                                .map(|p| p.form.name.clone());
+                            if let Some(name) = pending_name {
                                 self.pending.retain(|p| p.job != job);
+                                if let Some(h) = self.cancel_job(job) {
+                                    gwm::rollback_pending(name, h);
+                                }
                             }
                         }
                         if self.active >= self.tabs.len() {
