@@ -604,9 +604,12 @@ ask() {  # ask "Question" default  → reply (or default when not interactive)
   local q="$1" d="$2" r; if [ -t 0 ]; then printf '%s%s: ' "$q" "${d:+ [$d]}" >&2; read -r r; fi; echo "${r:-$d}"; }
 cmd_new() {
   local n="" h="" e="" a="" f="" u=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;; --user) u="$2"; shift 2;;
-    *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --on|--engine|--account|--folder|--user) [ $# -ge 2 ] || die "new: $1 needs a value";; esac
+    case "$1" in
+      --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;; --user) u="$2"; shift 2;;
+      *) n="$1"; shift;; esac
+  done
   echo "$(c 1)New session$(c 0) — a new tab running on one of your machines"
   if [ -z "$h" ]; then
     echo "Machines: $(hosts | cut -f1 | paste -sd' ' - | sed 's/ /, /g')"
@@ -1304,10 +1307,13 @@ for p in (d.get("Peer") or {}).values():
 }
 cmd_add() {
   local n="" addr="" user="" role="" yes="" via=""
-  while [ $# -gt 0 ]; do case "$1" in
-    --address) addr="$2"; shift 2;; --user) user="$2"; shift 2;; --role) role="$2"; shift 2;; -y|--yes) yes=1; shift;;
-    --via) via="$2"; shift 2;;
-    *) n="$1"; shift;; esac; done
+  while [ $# -gt 0 ]; do
+    case "$1" in --address|--user|--role|--via) [ $# -ge 2 ] || die "add: $1 needs a value";; esac
+    case "$1" in
+      --address) addr="$2"; shift 2;; --user) user="$2"; shift 2;; --role) role="$2"; shift 2;; -y|--yes) yes=1; shift;;
+      --via) via="$2"; shift 2;;
+      *) n="$1"; shift;; esac
+  done
   [ -z "$user" ] || [[ "$user" =~ $ACCOUNT_RE ]] || die "user: letters, digits, _ . - only, starting with a letter, digit or _"
   [ -n "$(self_name)" ] || die "run 'gwm init' on this machine first"
   local me mytarget; me="$(self_name)"; mytarget="$(hfield "$me" 2)"
@@ -1507,7 +1513,7 @@ case "${1:-open}" in
   tailnet) cmd_tailnet ;;  _tailnet) cmd_tailnet_data ;;
   share)   shift; cmd_share "$@" ;;
   chrome)  shift; cmd_chrome "$@" ;;
-  _chrome-tunnel) need_host "$2"; cmd_chrome_tunnel "$2" ;;
+  _chrome-tunnel) [ $# -ge 2 ] || die "usage: gwm _chrome-tunnel <host>"; need_host "$2"; cmd_chrome_tunnel "$2" ;;
   run)     [ $# -ge 3 ] || die "usage: gwm run <host> <command>"; shift; cmd_run "$@" ;;
   doctor) cmd_doctor ;;
   accounts) shift; cmd_accounts "$@" ;;  login) shift; cmd_login "$@" ;;
@@ -1516,7 +1522,7 @@ case "${1:-open}" in
   discover) discover ;;
   _data) cmd_data ;;
   pick) cmd_pick ;;
-  _startcmd) need_session "$2"; start_cmd "$2" ;;
+  _startcmd) [ $# -ge 2 ] || die "usage: gwm _startcmd <session>"; need_session "$2"; start_cmd "$2" ;;
   _shell) unset $CLAUDE_MARKERS; [ "${2:-}" = coordinator ] && printf '\033[38;5;209;1m✻ coordinator\033[0;2m — a terminal that can see every machine. Type \033[0;1mclaude\033[0;2m to ask it to summarise or delegate\n  (it reads coordinator/CLAUDE.md), or use gwm status · gwm peek · gwm send yourself.\033[0m\n\n'
           exec "${SHELL:-/bin/zsh}" -l ;;
   sidebar) exec python3 "$DIR/sidebar.py" "$ME" ;;

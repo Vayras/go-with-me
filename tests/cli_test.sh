@@ -254,6 +254,18 @@ test_missing_flag_values_report_clear_errors() {
     out="$(gwm spawn site --on me "$flag" 2>&1)"; rc=$?
     case "$rc:$out" in *"spawn: $flag needs a value"*) pass "spawn $flag without a value gives a clear error" ;; *) fail "spawn $flag missing value (rc=$rc, out=$out)" ;; esac
   done
+  for flag in --on --engine --account --folder --user; do
+    out="$(gwm new site "$flag" 2>&1)"; rc=$?
+    case "$rc:$out" in *"new: $flag needs a value"*) pass "new $flag without a value gives a clear error" ;; *) fail "new $flag missing value (rc=$rc, out=$out)" ;; esac
+  done
+  for flag in --address --user --role --via; do
+    out="$(gwm add box "$flag" 2>&1)"; rc=$?
+    case "$rc:$out" in *"add: $flag needs a value"*) pass "add $flag without a value gives a clear error" ;; *) fail "add $flag missing value (rc=$rc, out=$out)" ;; esac
+  done
+  for cmd in _chrome-tunnel _startcmd; do
+    out="$(gwm "$cmd" 2>&1)"; rc=$?
+    case "$rc:$out" in *"usage: gwm $cmd"*) pass "$cmd without an argument gives a usage error" ;; *) fail "$cmd missing argument (rc=$rc, out=$out)" ;; esac
+  done
   teardown
 }
 
