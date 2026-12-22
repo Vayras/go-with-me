@@ -149,6 +149,23 @@ test_vm_create_pushes_new_session_to_other_machines() {
   rm -rf "$td"
 }
 
+test_demo_reuses_and_cleans_its_config_directory() {
+  local td; td="$(mktemp -d)"; mkdir -p "$td/tmp"
+  local before after_second after_kill
+  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
+  before="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
+  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
+  after_second="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
+  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo kill >/dev/null 2>&1
+  after_kill="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
+  if [ "$before" -eq 1 ] && [ "$after_second" -eq 1 ] && [ "$after_kill" -eq 0 ]; then
+    pass "demo reuses one temp config directory and removes it on demo kill"
+  else
+    fail "demo temp dirs leaked (after first=$before, after second=$after_second, after kill=$after_kill)"
+  fi
+  rm -rf "$td"
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

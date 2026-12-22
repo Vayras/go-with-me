@@ -66,7 +66,13 @@ DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
 ME="$DIR/go-with-me"
 CFG="${GWM_CONFIG:-$HOME/.config/go-with-me}"
 if [ "${1:-}" = demo ]; then   # `gwm demo`: the real hub with pretend machines — no SSH, no logins, nothing real touched
-  export GWM_DEMO=1 GWM_HUB=gwm-demo GWM_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/go-with-me-demo.XXXXXX")"
+  # One fixed per-user directory instead of a fresh mktemp on every invocation: the hub's tabs and
+  # sidebar (and later `gwm demo` commands) inherit GWM_CONFIG and must keep reading it after this
+  # process execs zellij, and `gwm demo kill` removes the same directory when the demo is over.
+  _demo_tmp="${TMPDIR:-/tmp}"; _demo_dir="${_demo_tmp%/}/go-with-me-demo.${UID:-$(id -u)}"; unset _demo_tmp
+  if [ ! -d "$_demo_dir" ]; then mkdir -p -m 700 "$_demo_dir" || { echo "go-with-me: can't create $_demo_dir" >&2; exit 1; }; fi
+  if [ -L "$_demo_dir" ] || [ ! -O "$_demo_dir" ]; then echo "go-with-me: $_demo_dir is not a demo directory owned by you" >&2; exit 1; fi
+  export GWM_DEMO=1 GWM_HUB=gwm-demo GWM_CONFIG="$_demo_dir"; unset _demo_dir
   cp "$DIR/demo/hosts.conf" "$DIR/demo/sessions.conf" "$GWM_CONFIG/"; echo studio > "$GWM_CONFIG/self"
   CFG="$GWM_CONFIG"; shift; [ $# -gt 0 ] || set -- open   # `gwm demo status` etc. also work on the pretend data
 fi
@@ -1460,7 +1466,9 @@ if [ -z "${GWM_QUIET:-}" ] && [ -f "$HOSTS" ] && [ -f "$SESSIONS" ]; then hosts 
 export GWM_QUIET=1
 case "${1:-open}" in
   open) if [ $# -ge 2 ]; then cmd_open_session "$2"; else cmd_open; fi ;;  board) cmd_board ;;  status) print_table ;;
-  kill) zellij kill-session "$HUBNAME" >/dev/null 2>&1; zellij delete-session "$HUBNAME" >/dev/null 2>&1; echo "Hub closed. Sessions keep running on their machines." ;;
+  kill) zellij kill-session "$HUBNAME" >/dev/null 2>&1; zellij delete-session "$HUBNAME" >/dev/null 2>&1
+        if [ -n "${GWM_DEMO:-}" ] && [ "$(basename "$CFG")" = "go-with-me-demo.${UID:-$(id -u)}" ]; then rm -rf -- "$CFG"; echo "Demo hub closed; its temporary config was removed."
+        else echo "Hub closed. Sessions keep running on their machines."; fi ;;
   who) cmd_who ;;
   attach-coordinator) cmd_attach_coordinator ;;
   coordinator) shift; cmd_coordinator "$@" ;;
