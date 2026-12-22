@@ -166,6 +166,14 @@ test_demo_reuses_and_cleans_its_config_directory() {
   rm -rf "$td"
 }
 
+test_on_flag_without_value_reports_a_clear_error() {
+  setup
+  local out rc
+  out="$(gwm login default --on 2>&1)"; rc=$?
+  case "$rc:$out" in *"--on needs a host name"*) pass "--on without a value gives a clear error" ;; *) fail "--on without a value (rc=$rc, out=$out)" ;; esac
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

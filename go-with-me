@@ -153,7 +153,10 @@ has_cmd() { run_script "$1" "command -v $2 >/dev/null 2>&1 && echo GWM_FOUND" 2>
 # --on <host> option parsing (default: this machine)
 ON=""; ARGS=()
 parse_on() { ON="$(self_name)"; ARGS=(); while [ $# -gt 0 ]; do
-  case "$1" in --on) ON="$2"; shift 2;; *) ARGS+=("$1"); shift;; esac; done; need_host "$ON"; }
+  case "$1" in
+    --on) [ $# -ge 2 ] || die "--on needs a host name"; ON="$2"; shift 2;;
+    *) ARGS+=("$1"); shift;;
+  esac; done; need_host "$ON"; }
 
 # ---------- status ----------
 PROBE='
