@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Where `gwm` lives. Apps opened from Finder get a minimal PATH, so look in the usual places.
@@ -261,8 +263,35 @@ pub fn browser_up() -> bool {
     std::net::TcpStream::connect_timeout(&"127.0.0.1:9339".parse().unwrap(), Duration::from_millis(150)).is_ok()
 }
 
+/// Handle to a background job's process, so closing a pending tab can stop the `gwm` command
+/// that is still creating its session.
+#[derive(Clone)]
+pub struct JobHandle {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl JobHandle {
+    fn new() -> Self {
+        Self { child: Arc::new(Mutex::new(None)), cancelled: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Kill the job's process if it is still running. Safe to call after it has exited, and
+    /// safe to call before the worker thread has stored the child (the flag catches that case).
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
 /// Run a gwm command in the background, streaming its output lines to the UI.
-pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) {
+pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) -> JobHandle {
+    let handle = JobHandle::new();
+    let h = handle.clone();
     std::thread::spawn(move || {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let child = command(&refs).env("NO_COLOR", "1").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
@@ -290,8 +319,17 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
                 last
             })
         });
+        let out = child.stdout.take();
+        if let Ok(mut guard) = h.child.lock() {
+            *guard = Some(child);
+            if h.cancelled.load(Ordering::SeqCst) {
+                if let Some(c) = guard.as_mut() {
+                    let _ = c.kill();
+                }
+            }
+        }
         let mut last = String::new();
-        if let Some(out) = child.stdout.take() {
+        if let Some(out) = out {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 let line = strip_ansi(&line);
                 if !line.trim().is_empty() {
@@ -301,12 +339,17 @@ pub fn run_job(id: u64, args: Vec<String>, tx: Sender<Msg>, ctx: egui::Context) 
                 }
             }
         }
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        // Reap the process; cancelled inside the lock above or by the UI, it reports failure here.
+        let ok = match h.child.lock().ok().and_then(|mut guard| guard.take()) {
+            Some(mut child) => child.wait().map(|s| s.success()).unwrap_or(false),
+            None => false,
+        };
         let err_last = err.and_then(|h| h.join().ok()).unwrap_or_default();
         let summary = if ok || err_last.is_empty() { last } else { err_last };
         let _ = tx.send(Msg::JobDone(id, ok, summary));
         ctx.request_repaint();
     });
+    handle
 }
 
 pub fn strip_ansi(s: &str) -> String {
@@ -365,5 +408,33 @@ studio|H|23%|31/64G|qwen|-|40%\nstudio|M|qwen:latest|17.2\nstudio|S|work|3|1|✳
     #[test]
     fn strips_ansi() {
         assert_eq!(strip_ansi("\u{1b}[32m✓\u{1b}[0m done"), "✓ done");
+    }
+
+    #[test]
+    fn job_handle_cancel_kills_the_child_and_is_idempotent() {
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let h = JobHandle::new();
+        *h.child.lock().unwrap() = Some(child);
+        h.cancel();
+        h.cancel(); // a second cancel after the process is gone must not panic or hang
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "killed child should not report success");
+    }
+
+    #[test]
+    fn job_handle_cancel_before_child_is_stored_still_kills_it() {
+        let h = JobHandle::new();
+        h.cancel(); // worker thread hasn't stored the child yet
+        assert!(h.cancelled.load(Ordering::SeqCst));
+        let child = Command::new("sleep").arg("30").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        *h.child.lock().unwrap() = Some(child);
+        if h.cancelled.load(Ordering::SeqCst) {
+            if let Some(c) = h.child.lock().unwrap().as_mut() {
+                let _ = c.kill();
+            }
+        }
+        let mut child = h.child.lock().unwrap().take().unwrap();
+        assert!(!child.wait().unwrap().success());
     }
 }

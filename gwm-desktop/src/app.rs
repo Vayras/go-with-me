@@ -116,6 +116,7 @@ pub struct App {
     ending: HashSet<String>,     // sessions being ended right now
     pending: Vec<Pending>,
     jobs: HashMap<u64, Job>,
+    job_handles: HashMap<u64, gwm::JobHandle>,
     next_job: u64,
     toasts: Vec<Toast>,
     font_size: f32,
@@ -146,6 +147,7 @@ impl App {
             ending: HashSet::new(),
             pending: Vec::new(),
             jobs: HashMap::new(),
+            job_handles: HashMap::new(),
             next_job: 1,
             toasts: Vec::new(),
             font_size: 13.0,
@@ -228,8 +230,17 @@ impl App {
         let id = self.next_job;
         self.next_job += 1;
         self.jobs.insert(id, Job { kind, title: title.into(), lines: Vec::new(), done: None });
-        gwm::run_job(id, args, self.tx.clone(), ctx.clone());
+        let handle = gwm::run_job(id, args, self.tx.clone(), ctx.clone());
+        self.job_handles.insert(id, handle);
         id
+    }
+
+    /// Stop a background job and forget it, so its late JobDone is ignored (no error toast).
+    fn cancel_job(&mut self, id: u64) {
+        self.jobs.remove(&id);
+        if let Some(h) = self.job_handles.remove(&id) {
+            h.cancel();
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, ok: bool) {
@@ -263,6 +274,7 @@ impl App {
                     }
                 }
                 Msg::JobDone(id, ok, last) => {
+                    self.job_handles.remove(&id);
                     let Some(j) = self.jobs.get_mut(&id) else { continue };
                     j.done = Some(ok);
                     let title = j.title.clone();
@@ -326,6 +338,14 @@ impl App {
                         let tab = self.tabs.remove(i); // disconnects; the session keeps running on its machine
                         // closing a failed pending session's tab discards it
                         self.pending.retain(|p| !(p.failed && p.form.name == tab.key));
+                        // closing a tab whose session is still being created stops that job and
+                        // drops its optimistic sidebar row, so nothing lingers or flashes later
+                        if let Some(job) = tab.pending {
+                            if self.pending.iter().any(|p| p.job == job && !p.failed) {
+                                self.cancel_job(job);
+                                self.pending.retain(|p| p.job != job);
+                            }
+                        }
                         if self.active >= self.tabs.len() {
                             self.active = self.tabs.len().saturating_sub(1);
                         } else if i < self.active {
