@@ -477,7 +477,9 @@ test_archive_keeps_context_metadata() {
   export -f tmux
   gwm resume nullrec >/dev/null 2>&1
   unset -f tmux
-  if ! grep -q 'None' "$TD/sessions.meta"; then pass "null archived metadata is treated as unset"; else fail "null metadata became a value: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  if grep -q '^nullrec[[:space:]]*|' "$TD/sessions.conf" && ! grep -q 'None' "$TD/sessions.meta"; then
+    pass "null archived metadata is treated as unset"
+  else fail "null metadata: sessions=[$(grep '^nullrec' "$TD/sessions.conf")] meta=[$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
   teardown
 }
 
@@ -485,31 +487,69 @@ test_history_uses_the_live_process_transcript() {
   setup
   local proj="$TD/proj" cfg="$TD/home/.claude" bin="$TD/home/.local/bin"
   mkdir -p "$proj" "$cfg" "$bin"
-  local slug; slug="$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]","-",os.path.realpath(sys.argv[1])))' "$proj")"
-  mkdir -p "$cfg/projects/$slug"
+  local slug rproj rcfg; slug="$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]","-",os.path.realpath(sys.argv[1])))' "$proj")"
+  rproj="$(cd "$proj" && pwd -P)"; rcfg="$(cd "$cfg" && pwd -P)"
+  mkdir -p "$cfg/projects/$slug/subagents"
   printf '{"type":"user","message":{"content":"WANTED MESSAGE"}}\n' > "$cfg/projects/$slug/wanted.jsonl"
   printf '{"type":"user","message":{"content":"OTHER MESSAGE"}}\n' > "$cfg/projects/$slug/other.jsonl"
+  printf '{"type":"user","message":{"content":"HISTORY DECOY"}}\n' > "$cfg/history.jsonl"
+  printf '{"type":"user","message":{"content":"SUBAGENT DECOY"}}\n' > "$cfg/projects/$slug/subagents/agent-1.jsonl"
   touch -t 202001010000 "$cfg/projects/$slug/wanted.jsonl"   # the newest-file fallback would pick other.jsonl
   cat > "$bin/tmux" <<EOF
 #!/bin/bash
 case "\$1" in
-  display) case "\$*" in *pane_current_path*) echo "$proj" ;; *session_created*) echo 1 ;; *) echo 100 ;; esac ;;
+  display) case "\$*" in *pane_current_path*) echo "$rproj" ;; *session_created*) echo 1 ;; *) echo 100 ;; esac ;;
   show-environment) echo "CLAUDE_CONFIG_DIR=$cfg" ;;
 esac
 EOF
-  printf '#!/bin/bash\necho "200 100 claude"\n' > "$bin/ps"
-  # Realistic lsof -Ffn output: field type f, then name n. Only cwd and wanted.jsonl are real targets.
+  # PID 999999 is not this test's process, so Linux's /proc fallback stays out of the way.
+  printf '#!/bin/bash\necho "999999 100 claude"\n' > "$bin/ps"
+  # Realistic lsof -Ffn output: field type f, then name n. txt comes first, and only cwd and the
+  # project's wanted.jsonl are real targets (history.jsonl and the subagent file must be ignored).
   cat > "$bin/lsof" <<EOF
 #!/bin/bash
-printf 'p200\nfcwd\nn%s\nftxt\nn/usr/local/bin/claude\nf6\nn%s/history.jsonl\nf7\nn%s/projects/%s/subagents/agent-1.jsonl\nf8\nn%s/projects/%s/wanted.jsonl\n' "$proj" "$cfg" "$cfg" "$slug" "$cfg" "$slug"
+printf 'p999999\nftxt\nn/usr/local/bin/claude\nfcwd\nn%s\nf6\nn%s/history.jsonl\nf7\nn%s/projects/%s/subagents/agent-1.jsonl\nf8\nn%s/projects/%s/wanted.jsonl\n' "$rproj" "$rcfg" "$rcfg" "$slug" "$rcfg" "$slug"
 EOF
   chmod +x "$bin/tmux" "$bin/ps" "$bin/lsof"
   printf 'site | me | claude | default | %s\n' "$proj" > "$TD/sessions.conf"
   local out; out="$(gwm history site 5 2>&1)"
-  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]] && [[ "$out" == *"$proj"* ]]; then
+  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]] && [[ "$out" != *"DECOY"* ]] && [[ "$out" == *"$rproj"* ]]; then
     pass "history follows the transcript the live claude process has open"
   else
     fail "history picked the wrong transcript or folder: $out"
+  fi
+  teardown
+}
+
+test_paste_failure_deletes_the_tmux_buffer() {
+  setup
+  export TD
+  tmux() { printf '%s\n' "$*" >> "$TD/tmux_calls"; case "$*" in *paste-buffer*) return 1 ;; esac; return 0; }
+  export -f tmux
+  gwm send site "x" >/dev/null 2>&1
+  printf 'x\n' > "$TD/f.txt"
+  gwm share "$TD/f.txt" site >/dev/null 2>&1 || true
+  unset -f tmux
+  local loaded deleted
+  loaded="$(awk '/load-buffer/{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort)"
+  deleted="$(awk '/delete-buffer/{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort)"
+  if [ -n "$loaded" ] && [ "$loaded" = "$deleted" ] && [ "$(wc -l <<<"$loaded" | tr -d ' ')" -ge 2 ]; then
+    pass "a failed paste deletes the buffer it loaded"
+  else
+    fail "buffers leaked (loaded=[$(tr '\n' ' ' <<<"$loaded")] deleted=[$(tr '\n' ' ' <<<"$deleted")])"
+  fi
+  teardown
+}
+
+test_append_keeps_a_last_row_without_newline() {
+  setup
+  printf 'site | me | claude | default | ~' > "$TD/sessions.conf"   # no trailing newline
+  gwm new extra --on me --engine shell --account - --folder "~" >/dev/null 2>&1
+  if [ "$(awk -F'|' '/^site/{print NF}' "$TD/sessions.conf")" = 5 ] && grep -q '^extra[[:space:]]*|' "$TD/sessions.conf" \
+     && [ "$(grep -c '|' "$TD/sessions.conf")" = 2 ]; then
+    pass "appending keeps a last row that had no trailing newline"
+  else
+    fail "last row corrupted: [$(tr '\n' ';' < "$TD/sessions.conf")]"
   fi
   teardown
 }
