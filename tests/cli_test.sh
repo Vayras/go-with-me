@@ -450,6 +450,38 @@ test_archive_keeps_context_metadata() {
   teardown
 }
 
+test_history_uses_the_live_process_transcript() {
+  setup
+  local proj="$TD/proj" cfg="$TD/home/.claude" bin="$TD/home/.local/bin"
+  mkdir -p "$proj" "$cfg" "$bin"
+  local slug; slug="$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]","-",os.path.realpath(sys.argv[1])))' "$proj")"
+  mkdir -p "$cfg/projects/$slug"
+  printf '{"type":"user","message":{"content":"WANTED MESSAGE"}}\n' > "$cfg/projects/$slug/wanted.jsonl"
+  printf '{"type":"user","message":{"content":"OTHER MESSAGE"}}\n' > "$cfg/projects/$slug/other.jsonl"
+  touch -t 202001010000 "$cfg/projects/$slug/wanted.jsonl"   # the newest-file fallback would pick other.jsonl
+  cat > "$bin/tmux" <<EOF
+#!/bin/bash
+case "\$1" in
+  display) echo 100 ;;
+  show-environment) echo "CLAUDE_CONFIG_DIR=$cfg" ;;
+esac
+EOF
+  printf '#!/bin/bash\necho "200 100 claude"\n' > "$bin/ps"
+  cat > "$bin/lsof" <<EOF
+#!/bin/bash
+case "\$*" in *"-d cwd"*) echo "n$proj" ;; *) echo "n$cfg/projects/$slug/wanted.jsonl" ;; esac
+EOF
+  chmod +x "$bin/tmux" "$bin/ps" "$bin/lsof"
+  printf 'site | me | claude | default | %s\n' "$proj" > "$TD/sessions.conf"
+  local out; out="$(gwm history site 5 2>&1)"
+  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]]; then
+    pass "history follows the transcript the live claude process has open"
+  else
+    fail "history picked the wrong transcript: $out"
+  fi
+  teardown
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd
