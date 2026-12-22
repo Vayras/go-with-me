@@ -358,6 +358,202 @@ test_vm_names_and_yes_flag_are_parsed_safely() {
   teardown
 }
 
+test_send_uses_a_unique_tmux_buffer_per_call() {
+  setup
+  export TD
+  tmux() { printf '%s\n' "$*" >> "$TD/tmux_calls"; return 0; }
+  export -f tmux
+  gwm send site "one" >/dev/null 2>&1
+  gwm send site "two" >/dev/null 2>&1
+  printf 'x\n' > "$TD/f.txt"
+  gwm share "$TD/f.txt" site >/dev/null 2>&1 || true   # deliver → type_into
+  unset -f tmux
+  local buffers; buffers="$(awk '{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort -u)"
+  if [ "$(awk '{for(i=1;i<=NF;i++) if($i=="-b") c++} END{print c+0}' "$TD/tmux_calls")" -ge 3 ] && [ "$(wc -l <<<"$buffers" | tr -d ' ')" -ge 3 ] \
+     && ! grep -qxE 'gwm|gwmfile' <<<"$buffers"; then
+    pass "send and type-into use a unique tmux buffer each time"
+  else
+    fail "tmux buffer names were not unique: [$(tr '\n' ' ' <<<"$buffers")] calls=[$(tr '\n' ';' < "$TD/tmux_calls" 2>/dev/null)]"
+  fi
+  teardown
+}
+
+test_config_writes_wait_for_the_lock() {
+  setup
+  local run=("env" "GWM_CONFIG=$TD" "GWM_QUIET=1" "GWM_NO_TAB=1" "SHELL=/bin/bash" "$BIN")
+  # Hold the same flock a writer takes, from a separate process.
+  ( exec 9>"$TD/sessions.conf.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; : > "$TD/lock-held"; sleep 2 ) &
+  local holder=$! i=0
+  while [ ! -e "$TD/lock-held" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  "${run[@]}" new locked --on me --engine shell --account - --folder "~" >/dev/null 2>&1 &
+  local pid=$! blocked=0
+  sleep 0.6
+  grep -q '^locked[[:space:]]*|' "$TD/sessions.conf" || blocked=1
+  wait "$holder"; wait "$pid"
+  if [ "$blocked" = 1 ] && grep -q '^locked[[:space:]]*|' "$TD/sessions.conf"; then pass "a config write waits for the lock, then completes"
+  else fail "config write did not respect the lock (blocked=$blocked, sessions=[$(tr '\n' ';' < "$TD/sessions.conf")])"; fi
+  # A lock file left behind by a dead writer must not block: flock is released when the process exits.
+  : > "$TD/sessions.conf.lock"
+  "${run[@]}" new left-over --on me --engine shell --account - --folder "~" >/dev/null 2>&1
+  if grep -q '^left-over[[:space:]]*|' "$TD/sessions.conf"; then pass "a leftover lock file doesn't block the next writer"; else fail "leftover lock blocked the write"; fi
+  teardown
+}
+
+test_session_metadata_sidecar() {
+  setup
+  gwm new meta-sess --on me --engine claude --account default --folder "~" --context proj >/dev/null 2>&1
+  if [ -f "$TD/sessions.meta" ] && grep -q '^meta-sess[[:space:]]*|[[:space:]]*proj[[:space:]]*|' "$TD/sessions.meta"; then
+    pass "new --context writes the sidecar metadata"
+  else
+    fail "no context row in sessions.meta: [$(tr '\n' ';' < "$TD/sessions.meta" 2>/dev/null)]"
+  fi
+  if [ "$(awk -F'|' '/^meta-sess/{print NF}' "$TD/sessions.conf")" = 5 ]; then pass "sessions.conf stays at five columns"; else fail "sessions.conf gained columns"; fi
+  tmux() { return 0; }   # never touch the real tmux server
+  export -f tmux
+  gwm close meta-sess --yes >/dev/null 2>&1
+  unset -f tmux
+  if ! grep -q '^meta-sess' "$TD/sessions.meta" 2>/dev/null; then pass "close removes the session's metadata"; else fail "metadata survived close"; fi
+  teardown
+}
+
+test_meta_syncs_with_update_to_other_machines() {
+  local td home; td="$(mktemp -d)"; home="$td/home"
+  mkdir -p "$home/.config/go-with-me" "$td/cfg"
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
+  printf 's1 | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
+  printf 's1 | proj | - | -\ns2 | | studio | ~/work\n' > "$td/cfg/sessions.meta"   # s2: empty context column
+  echo me > "$td/cfg/self"
+  printf 's1 | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
+  ssh() { exec "$SHELL" -l -s; }
+  export -f ssh
+  local remote="$home/.config/go-with-me/sessions.meta"
+  # A machine set up before this feature has no sessions.meta: the push must create it.
+  HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push >/dev/null 2>&1
+  if grep -q '^s1[[:space:]]*|[[:space:]]*proj' "$remote" 2>/dev/null; then pass "sync --push creates sessions.meta on a machine that lacks it"
+  else fail "sessions.meta not created: [$(tr '\n' ';' < "$remote" 2>/dev/null)]"; fi
+  if grep -q '^s2[[:space:]]*|[[:space:]]*main[[:space:]]*|[[:space:]]*studio[[:space:]]*|[[:space:]]*~/work' "$remote"; then pass "an empty metadata column keeps the later columns in place"
+  else fail "metadata columns shifted: [$(grep '^s2' "$remote")]"; fi
+  # A later change updates the row in place and keeps unrelated rows.
+  printf 's1 | proj2 | - | -\n' > "$td/cfg/sessions.meta"
+  printf 'keep | main | - | -\n' >> "$remote"
+  HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push >/dev/null 2>&1
+  unset -f ssh
+  if grep -q '^s1[[:space:]]*|[[:space:]]*proj2' "$remote" && [ "$(grep -c '^s1' "$remote")" = 1 ] && grep -q '^keep' "$remote"; then
+    pass "sync --push updates a machine's metadata row without duplicating it"
+  else
+    fail "metadata sync: [$(tr '\n' ';' < "$remote" 2>/dev/null)]"
+  fi
+  rm -rf "$td"
+}
+
+test_archive_keeps_context_metadata() {
+  setup
+  gwm new arch-sess --on me --engine claude --account default --folder "~" --context proj >/dev/null 2>&1
+  printf 'arch-sess | proj | studio | ~/work\n' > "$TD/sessions.meta"   # machine and extra folders too
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm close arch-sess --yes >/dev/null 2>&1
+  unset -f tmux
+  local rec; rec="$(cat "$TD/home/.config/go-with-me/archive"/arch-sess-*.json 2>/dev/null)"
+  if grep -q '"context": "proj"' <<<"$rec" && grep -q '"default_machine": "studio"' <<<"$rec" && grep -q '"extra_dirs": "~/work"' <<<"$rec"; then
+    pass "archive records keep context, machine and extra folders"
+  else fail "archive record: $rec"; fi
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm resume arch-sess >/dev/null 2>&1
+  unset -f tmux
+  if grep -q '^arch-sess[[:space:]]*|[[:space:]]*proj[[:space:]]*|[[:space:]]*studio[[:space:]]*|[[:space:]]*~/work' "$TD/sessions.meta"; then
+    pass "resume restores context, machine and extra folders"
+  else fail "resume metadata: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  # A tampered record must be refused before it creates a session anywhere.
+  printf '%s\n' '{"name":"evil","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"","transcript":"","context":"bad ctx","default_machine":"-","extra_dirs":"-"}' \
+    > "$TD/home/.config/go-with-me/archive/evil-20260101-000000.json"
+  gwm resume evil >/dev/null 2>&1
+  if ! grep -q '^evil[[:space:]]*|' "$TD/sessions.conf"; then pass "resume refuses invalid metadata before creating the session"; else fail "resume created a session from an invalid record"; fi
+  # Null metadata from an old/hand-edited record must not become the literal string "None".
+  printf '%s\n' '{"name":"nullrec","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"","transcript":"","context":null,"default_machine":null,"extra_dirs":null}' \
+    > "$TD/home/.config/go-with-me/archive/nullrec-20260101-000000.json"
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm resume nullrec >/dev/null 2>&1
+  unset -f tmux
+  if grep -q '^nullrec[[:space:]]*|' "$TD/sessions.conf" && ! grep -q 'None' "$TD/sessions.meta"; then
+    pass "null archived metadata is treated as unset"
+  else fail "null metadata: sessions=[$(grep '^nullrec' "$TD/sessions.conf")] meta=[$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  teardown
+}
+
+test_history_uses_the_live_process_transcript() {
+  setup
+  local proj="$TD/proj" cfg="$TD/home/.claude" bin="$TD/home/.local/bin"
+  mkdir -p "$proj" "$cfg" "$bin"
+  local slug rproj rcfg; slug="$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9]","-",os.path.realpath(sys.argv[1])))' "$proj")"
+  rproj="$(cd "$proj" && pwd -P)"; rcfg="$(cd "$cfg" && pwd -P)"
+  mkdir -p "$cfg/projects/$slug/subagents"
+  printf '{"type":"user","message":{"content":"WANTED MESSAGE"}}\n' > "$cfg/projects/$slug/wanted.jsonl"
+  printf '{"type":"user","message":{"content":"OTHER MESSAGE"}}\n' > "$cfg/projects/$slug/other.jsonl"
+  printf '{"type":"user","message":{"content":"HISTORY DECOY"}}\n' > "$cfg/history.jsonl"
+  printf '{"type":"user","message":{"content":"SUBAGENT DECOY"}}\n' > "$cfg/projects/$slug/subagents/agent-1.jsonl"
+  touch -t 202001010000 "$cfg/projects/$slug/wanted.jsonl"   # the newest-file fallback would pick other.jsonl
+  cat > "$bin/tmux" <<EOF
+#!/bin/bash
+case "\$1" in
+  display) case "\$*" in *pane_current_path*) echo "$rproj" ;; *session_created*) echo 1 ;; *) echo 100 ;; esac ;;
+  show-environment) echo "CLAUDE_CONFIG_DIR=$cfg" ;;
+esac
+EOF
+  # PID 999999 is not this test's process, so Linux's /proc fallback stays out of the way.
+  printf '#!/bin/bash\necho "999999 100 claude"\n' > "$bin/ps"
+  # Realistic lsof -Ffn output: field type f, then name n. txt comes first, and only cwd and the
+  # project's wanted.jsonl are real targets (history.jsonl and the subagent file must be ignored).
+  cat > "$bin/lsof" <<EOF
+#!/bin/bash
+printf 'p999999\nftxt\nn/usr/local/bin/claude\nfcwd\nn%s\nf6\nn%s/history.jsonl\nf7\nn%s/projects/%s/subagents/agent-1.jsonl\nf8\nn%s/projects/%s/wanted.jsonl\n' "$rproj" "$rcfg" "$rcfg" "$slug" "$rcfg" "$slug"
+EOF
+  chmod +x "$bin/tmux" "$bin/ps" "$bin/lsof"
+  printf 'site | me | claude | default | %s\n' "$proj" > "$TD/sessions.conf"
+  local out; out="$(gwm history site 5 2>&1)"
+  if [[ "$out" == *"WANTED MESSAGE"* ]] && [[ "$out" != *"OTHER MESSAGE"* ]] && [[ "$out" != *"DECOY"* ]] && [[ "$out" == *"$rproj"* ]]; then
+    pass "history follows the transcript the live claude process has open"
+  else
+    fail "history picked the wrong transcript or folder: $out"
+  fi
+  teardown
+}
+
+test_paste_failure_deletes_the_tmux_buffer() {
+  setup
+  export TD
+  tmux() { printf '%s\n' "$*" >> "$TD/tmux_calls"; case "$*" in *paste-buffer*) return 1 ;; esac; return 0; }
+  export -f tmux
+  gwm send site "x" >/dev/null 2>&1
+  printf 'x\n' > "$TD/f.txt"
+  gwm share "$TD/f.txt" site >/dev/null 2>&1 || true
+  unset -f tmux
+  local loaded deleted
+  loaded="$(awk '/load-buffer/{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort)"
+  deleted="$(awk '/delete-buffer/{for(i=1;i<=NF;i++) if($i=="-b") print $(i+1)}' "$TD/tmux_calls" | sort)"
+  if [ -n "$loaded" ] && [ "$loaded" = "$deleted" ] && [ "$(wc -l <<<"$loaded" | tr -d ' ')" -ge 2 ]; then
+    pass "a failed paste deletes the buffer it loaded"
+  else
+    fail "buffers leaked (loaded=[$(tr '\n' ' ' <<<"$loaded")] deleted=[$(tr '\n' ' ' <<<"$deleted")])"
+  fi
+  teardown
+}
+
+test_append_keeps_a_last_row_without_newline() {
+  setup
+  printf 'site | me | claude | default | ~' > "$TD/sessions.conf"   # no trailing newline
+  gwm new extra --on me --engine shell --account - --folder "~" >/dev/null 2>&1
+  if [ "$(awk -F'|' '/^site/{print NF}' "$TD/sessions.conf")" = 5 ] && grep -q '^extra[[:space:]]*|' "$TD/sessions.conf" \
+     && [ "$(grep -c '|' "$TD/sessions.conf")" = 2 ]; then
+    pass "appending keeps a last row that had no trailing newline"
+  else
+    fail "last row corrupted: [$(tr '\n' ';' < "$TD/sessions.conf")]"
+  fi
+  teardown
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd
@@ -398,7 +594,7 @@ test_missing_flag_values_report_clear_errors() {
     out="$(gwm spawn site --on me "$flag" 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ] && [[ "$out" == *"spawn: $flag needs a value"* ]]; then pass "spawn $flag without a value gives a clear error"; else fail "spawn $flag missing value (rc=$rc, out=$out)"; fi
   done
-  for flag in --on --engine --account --folder --user; do
+  for flag in --on --engine --account --folder --user --context; do
     out="$(gwm new site "$flag" 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ] && [[ "$out" == *"new: $flag needs a value"* ]]; then pass "new $flag without a value gives a clear error"; else fail "new $flag missing value (rc=$rc, out=$out)"; fi
   done

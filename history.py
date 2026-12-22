@@ -22,8 +22,39 @@ def sh(*a):
         return ""
 
 
+def open_paths(pid):
+    """[(fd kind, path)] for a process. /proc on Linux, lsof elsewhere (-n -P: never resolve names)."""
+    proc = f"/proc/{pid}"
+    if os.path.isdir(proc):
+        out = []
+        try:
+            out.append(("cwd", os.readlink(os.path.join(proc, "cwd"))))
+        except OSError:
+            pass
+        try:
+            for fd in os.listdir(os.path.join(proc, "fd")):
+                try:
+                    out.append((fd, os.readlink(os.path.join(proc, "fd", fd))))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return out
+    entries, kind = [], ""
+    for line in sh("lsof", "-n", "-P", "-a", "-p", pid, "-Ffn").splitlines():
+        if line.startswith("f"):
+            kind = line[1:]
+        elif line.startswith("n"):
+            entries.append((kind, line[1:]))
+    return entries
+
+
 def find_live():
-    """(folder, config dir) of a claude process running in tmux session gwm-<name>, if any."""
+    """(folder, config dir, open .jsonl files) of a claude process in tmux session gwm-<name>, if any.
+
+    The open files let history pick exactly the conversation that process is using, so two
+    sessions sharing a folder and account can't read each other's chat.
+    """
     pane = sh("tmux", "display", "-p", "-t", f"=gwm-{name}:", "#{pane_pid}")
     if not pane:
         return None
@@ -39,27 +70,38 @@ def find_live():
         while q in procs and q != pane:
             q = procs[q][0]
         if q == pane:
-            cwd = sh("lsof", "-a", "-p", pid, "-d", "cwd", "-Fn")
-            cwd = next((l[1:] for l in cwd.splitlines() if l.startswith("n")), "")
+            entries = open_paths(pid)
+            cwd = next((p for k, p in entries if k == "cwd"), "")   # only the f c w d entry
+            transcripts = [p for k, p in entries if k.isdigit() and p.endswith(".jsonl")]
             env = sh("tmux", "show-environment", "-t", f"=gwm-{name}", "CLAUDE_CONFIG_DIR")
             cfg = env.split("=", 1)[1] if env.startswith("CLAUDE_CONFIG_DIR=") else os.path.expanduser("~/.claude")
-            return cwd or None, cfg
+            return cwd or None, cfg, transcripts
     return None
 
 
 live = find_live()
-folder, config = (live if live else (fb_folder, fb_config))
+folder, config, live_files = live if live else (fb_folder, fb_config, [])
 if live and not folder:
     folder = sh("tmux", "display", "-p", "-t", f"=gwm-{name}:", "#{pane_current_path}") or fb_folder
 slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder))
-files = sorted(glob.glob(os.path.join(config, "projects", slug, "*.jsonl")), key=os.path.getmtime, reverse=True)
-if locate and not live:
-    # claude isn't running in the session: only accept a conversation that was active while this session existed,
+project_dir = os.path.realpath(os.path.join(config, "projects", slug))
+# Only a conversation directly in this project's folder counts: not ~/.claude/history.jsonl, not
+# subagent transcripts (.../subagents/agent-*.jsonl), not .jsonl data files inside a repo.
+# Compare real paths: lsof and /proc report the kernel's (symlink-free) path.
+live_transcript = next((p for p in live_files if os.path.realpath(os.path.dirname(p)) == project_dir and os.path.isfile(p)), "")
+files = sorted(glob.glob(os.path.join(project_dir, "*.jsonl")), key=os.path.getmtime, reverse=True)
+if locate and not live_transcript:
+    # No exact match: only accept a conversation that was active while this session existed,
     # never just "the newest one in the folder" (that may belong to another session)
     created = sh("tmux", "display", "-p", "-t", f"=gwm-{name}:", "#{session_created}")
-    files = [f for f in files if created.isdigit() and os.path.getmtime(f) >= int(created)][:1]
+    if created.isdigit():
+        files = [f for f in files if os.path.getmtime(f) >= int(created)][:1]
+    else:
+        files = []
 if explicit and os.path.isfile(explicit):
     files = [explicit]
+elif live_transcript:
+    files = [live_transcript]   # exactly the conversation the running claude has open
 if not files:
     if locate:
         print("{}"); sys.exit(0)
