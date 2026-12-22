@@ -15,7 +15,10 @@
       "Bash(go-with-me send:*)",
       "Bash(ssh:*)",
       "Bash(gwm spawn:*)",
-      "Bash(gwm resume:*)"
+      "Bash(gwm resume:*)",
+      "Bash(gwm login:*)",
+      "Bash(gwm pull:*)",
+      "Bash(gwm opencode-setup:*)"
     ]
   }
 }
