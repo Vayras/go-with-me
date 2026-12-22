@@ -88,6 +88,7 @@ rows() {  # rows <file> <ncols>  → tab-separated, trimmed, comments skipped
 }
 # Config values end up inside commands on other machines, so only safe characters are accepted.
 NAME_RE='^[A-Za-z0-9_.-]+$'; FOLDER_RE='^[A-Za-z0-9_./~ -]+$'; TARGET_RE='^([A-Za-z0-9_.-]+@)?[A-Za-z0-9_.:-]+$|^vm:[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+$'
+MODEL_RE='^[A-Za-z0-9][A-Za-z0-9._:/@-]*$'
 hosts() {    # name target role
   rows "$HOSTS" 3 | while IFS=$'\t' read -r h t r; do
     if [[ "$h" =~ $NAME_RE ]] && [[ "$t" =~ $TARGET_RE ]]; then printf '%s\t%s\t%s\n' "$h" "$t" "$r"
@@ -796,6 +797,7 @@ for m in json.load(sys.stdin).get(\"models\", []):
 elif command -v ollama >/dev/null; then echo "INSTALLED"; ollama list; echo; echo "LOADED IN MEMORY"; ollama ps
 else echo "no local model server (oMLX: brew tap jundot/omlx https://github.com/jundot/omlx && brew install jundot/omlx/omlx && omlx start)"; fi'; }
 cmd_pull() { parse_on "$@"; local m="${ARGS[0]:-}"; [ -n "$m" ] || die "usage: gwm pull <model> [--on host]"
+  [[ "$m" =~ $MODEL_RE ]] || die "model name: letters, digits and . _ : / @ - only"
   case "$m" in
     */*) run_tty "$ON" "py=/opt/homebrew/opt/omlx/libexec/bin/python; [ -x \$py ] || { echo 'oMLX not installed'; exit 1; }
 \$py -c 'import sys, os; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], local_dir=os.path.expanduser(\"~/.omlx/models/\") + sys.argv[1].split(\"/\")[-1]))' '$m'" ;;
@@ -804,6 +806,7 @@ cmd_pull() { parse_on "$@"; local m="${ARGS[0]:-}"; [ -n "$m" ] || die "usage: g
 cmd_opencode_setup() {
   parse_on "$@"; local model="" i=0
   while [ $i -lt ${#ARGS[@]} ]; do [ "${ARGS[$i]}" = --model ] && model="${ARGS[$((i+1))]}"; i=$((i+1)); done
+  [ -z "$model" ] || [[ "$model" =~ $MODEL_RE ]] || die "model name: letters, digits and . _ : / @ - only"
   run_script "$ON" "
 f=\$HOME/.config/opencode/opencode.json; mkdir -p \$(dirname \$f); [ -f \$f ] && cp \$f \$f.bak
 t=\$(mktemp); srv=ollama; k=\$(cat ~/.omlx/api_key 2>/dev/null); A=(); [ -n \"\$k\" ] && A=(-H \"Authorization: Bearer \$k\")

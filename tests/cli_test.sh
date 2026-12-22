@@ -53,6 +53,15 @@ test_login_rejects_injected_account() {
   teardown
 }
 
+test_model_commands_reject_injected_names() {
+  setup
+  local marker="$TD/PWNED_MODEL"
+  expect_refused "pull rejects an injected Hugging Face model" "$marker" pull "org/model'; touch '$marker'; echo '"
+  expect_refused "pull rejects an injected Ollama model" "$marker" pull "qwen; touch '$marker'"
+  expect_refused "opencode-setup rejects an injected model" "$marker" opencode-setup --model "x'; touch '$marker'; echo '"
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
