@@ -660,7 +660,10 @@ impl App {
         // machines being set up right now (picked from the tailnet): shown as groups already
         let new_machines: Vec<String> = {
             let mut v: Vec<String> = self.pending.iter().map(|p| p.form.machine.clone()).filter(|m| !hosts.iter().any(|h| &h.name == m)).collect();
-            v.dedup();
+            // dedup only removes *adjacent* duplicates, so two pending sessions for the same
+            // not-yet-saved machine (interleaved with another) would render as two groups.
+            let mut seen = HashSet::new();
+            v.retain(|m| seen.insert(m.clone()));
             v
         };
         for m in &new_machines {
