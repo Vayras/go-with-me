@@ -11,7 +11,7 @@ Layout, grouped by what belongs together:
 Click a line (or ↑/↓ + Enter) to jump; opening a stopped session starts it. Keys: n new · x close · r refresh · ? help.
 State comes from `gwm _data` (one shared, cached SSH sweep); tabs are driven with `zellij action`.
 """
-import curses, fcntl, json, os, subprocess, sys, threading, time
+import curses, fcntl, json, math, os, subprocess, sys, threading, time
 
 GWM = sys.argv[1] if len(sys.argv) > 1 else "gwm"
 ICON = {"claude": "✻", "opencode": "◇", "shell": "$", "kimi": "◆", "codex": "◎", "gemini": "✦"}
@@ -237,7 +237,8 @@ def usage_rows(add, hp):
 def ram_pct(ram):
     try:
         used, tot = ram.rstrip("G").split("/")
-        return 100.0 * float(used) / float(tot)
+        p = 100.0 * float(used) / float(tot)
+        return p if math.isfinite(p) else None
     except Exception:
         return None
 

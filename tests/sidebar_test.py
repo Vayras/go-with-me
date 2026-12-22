@@ -75,6 +75,10 @@ def malformed_probe_values_do_not_crash_data_loading_or_building():
         rows = sidebar.model_rows(sidebar.state["probe"]["me"]["mlist"])
         assert rows == [("model", 0.0)], f"unparseable model size should be 0.0, got {rows}"
         sidebar.build()                      # must not raise on the malformed values
+        for bad in ("nan/64G", "1e400/64G", "inf/64G"):
+            assert sidebar.ram_pct(bad) is None, f"ram_pct({bad!r}) should be None, got {sidebar.ram_pct(bad)!r}"
+            sidebar.state["probe"]["me"]["ram"] = bad
+            sidebar.build()                  # non-finite RAM must not raise ValueError/OverflowError
     finally:
         sidebar.run = old_run
 
