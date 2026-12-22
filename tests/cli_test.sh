@@ -322,6 +322,42 @@ test_chrome_tunnel_ssh_passes_end_of_options() {
   teardown
 }
 
+test_spawn_prompt_is_passed_after_end_of_options() {
+  setup
+  export TD
+  tmux() { printf '%s\n' "$*" >> "$TD/tmux_calls"; [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  local out rc
+  out="$(gwm spawn x --on me --prompt '--dangerously-skip-permissions' 2>&1)"; rc=$?
+  unset -f tmux
+  if [ "$rc" -eq 0 ] && grep -qF 'claude -- ' "$TD/tmux_calls"; then
+    pass "spawn passes the claude prompt after --"
+  else
+    fail "spawn claude prompt (rc=$rc, calls=[$(tr '\n' ';' < "$TD/tmux_calls" 2>/dev/null)] out=$out)"
+  fi
+  teardown
+}
+
+test_vm_names_and_yes_flag_are_parsed_safely() {
+  setup
+  export TD
+  limactl() { printf '%s\n' "$*" >> "$TD/limactl_calls"; return 0; }
+  export -f limactl
+  local out rc
+  out="$(gwm vm delete --yes box 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && grep -qxF 'delete --force box' "$TD/limactl_calls"; then
+    pass "vm delete --yes targets the named VM, not --yes"
+  else
+    fail "vm delete parsing (rc=$rc, calls=[$(tr '\n' ';' < "$TD/limactl_calls" 2>/dev/null)] out=$out)"
+  fi
+  out="$(gwm vm delete --yes -bad 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"VM name:"* ]]; then pass "vm delete rejects a name that starts with '-'"; else fail "vm delete -bad (rc=$rc, out=$out)"; fi
+  out="$(gwm vm create -bad --on me 2>&1)"; rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"VM name:"* ]]; then pass "vm create rejects a name that starts with '-'"; else fail "vm create -bad (rc=$rc, out=$out)"; fi
+  unset -f limactl
+  teardown
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd

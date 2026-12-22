@@ -521,7 +521,7 @@ cmd_spawn() {  # gwm spawn <name> --on <machine> [--engine e] [--account a] [--f
   sfield "$n" 1 >/dev/null 2>&1 || GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "$a" --folder "$f" </dev/null >/dev/null || exit 1
   local program="$e"
   [ "$e" = shell ] && program="true"
-  [ -n "$prompt" ] && [ "$e" = claude ] && program="claude \"\$(printf %s $(b64 "$prompt") | base64 -d)\""
+  [ -n "$prompt" ] && [ "$e" = claude ] && program="claude -- \"\$(printf %s $(b64 "$prompt") | base64 -d)\""
   start_detached "$n" "$program" || die "couldn't start '$n' on $h"
   if [ -n "$prompt" ] && [ "$e" != claude ] && [ "$e" != shell ]; then sleep 4; cmd_send "$n" "$prompt" >/dev/null; fi
   open_tab "$n" || true
@@ -787,17 +787,21 @@ cmd_login() {
 
 # ---------- VMs ----------
 cmd_vm() {
-  local sub="${1:-list}"; shift || true; parse_on "$@"; local name="${ARGS[0]:-}" yes=""
-  for x in "${ARGS[@]:-}"; do [ "$x" = --yes ] && yes=1; done
-  [ -z "$name" ] || [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "VM name: letters, digits, - and _ only"
+  local sub="${1:-list}"; shift || true; parse_on "$@"
+  local rest=() x name yes=""
+  for x in "${ARGS[@]:-}"; do
+    if [ "$x" = --yes ]; then yes=1; else rest+=("$x"); fi
+  done
+  name="${rest[0]:-}"
+  [ -z "$name" ] || [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "VM name: letters, digits, - and _ only, starting with a letter or digit"
   local cpus=4 mem=8 disk=60 i=1 opt val
   if [ "$sub" = create ]; then
     [ -n "$name" ] || die "usage: gwm vm create <name> [--on host] [--cpus N] [--memory GB] [--disk GB]"
-    while [ $i -lt ${#ARGS[@]} ]; do
-      opt="${ARGS[$i]}"
+    while [ $i -lt ${#rest[@]} ]; do
+      opt="${rest[$i]}"
       case "$opt" in --cpus|--memory|--disk) ;; *) die "vm create: unknown option '$opt'" ;; esac
-      [ $((i + 1)) -lt ${#ARGS[@]} ] || die "vm create: $opt needs a number"
-      val="${ARGS[$((i + 1))]}"
+      [ $((i + 1)) -lt ${#rest[@]} ] || die "vm create: $opt needs a number"
+      val="${rest[$((i + 1))]}"
       [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "vm create: $opt must be a positive whole number"
       case "$opt" in --cpus) cpus="$val";; --memory) mem="$val";; --disk) disk="$val";; esac
       i=$((i + 2))
