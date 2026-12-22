@@ -83,7 +83,7 @@ if [ "${1:-}" = demo ]; then   # `gwm demo`: the real hub with pretend machines 
   cp "$DIR/demo/hosts.conf" "$DIR/demo/sessions.conf" "$GWM_CONFIG/"; echo studio > "$GWM_CONFIG/self"
   CFG="$GWM_CONFIG"; shift; [ $# -gt 0 ] || set -- open   # `gwm demo status` etc. also work on the pretend data
 fi
-HOSTS="$CFG/hosts.conf"; SESSIONS="$CFG/sessions.conf"; SELF_FILE="$CFG/self"
+HOSTS="$CFG/hosts.conf"; SESSIONS="$CFG/sessions.conf"; META="$CFG/sessions.meta"; SELF_FILE="$CFG/self"
 PFX=gwm-
 ACCT_DIR='$HOME/.config/go-with-me/accounts'   # expanded on the target host
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -156,6 +156,38 @@ append_file() {  # append_file <file> <line>: append one row under the same lock
   local rc=$?
   cfg_unlock "$1"
   return $rc
+}
+# sessions.meta holds optional per-session state (context group, default machine, extra folders)
+# in a sidecar file, because appending columns to sessions.conf corrupts it for older gwm versions:
+# bash `read -r n h e a f` puts every remaining field into f.
+meta_rows() {  # name context machine extra_dirs (defaults filled in; invalid rows are skipped)
+  [ -f "$META" ] || return 0
+  rows "$META" 4 | while IFS=$'\t' read -r n ctx m d; do
+    [ -n "$ctx" ] || ctx=main; [ -n "$m" ] || m=-; [ -n "$d" ] || d=-
+    if [[ "$n" =~ $NAME_RE ]] && [[ "$ctx" =~ $NAME_RE ]] && { [ "$m" = - ] || [[ "$m" =~ $NAME_RE ]]; }; then
+      printf '%s\t%s\t%s\t%s\n' "$n" "$ctx" "$m" "$d"
+    elif [ -z "${GWM_QUIET:-}" ]; then echo "go-with-me: skipping metadata for '$n' in sessions.meta (unsafe characters)" >&2; fi
+  done
+}
+meta_fields() {  # meta_fields <name> → context<TAB>machine<TAB>extra_dirs (defaults when absent)
+  local r; r="$(meta_rows | awk -F'\t' -v n="$1" '$1==n{print $2"\t"$3"\t"$4; exit}')"
+  [ -n "$r" ] && printf '%s\n' "$r" || printf 'main\t-\t-\n'
+}
+meta_set() {  # meta_set <name> <context> <machine> <extra_dirs>
+  local n="$1" ctx="$2" m="$3" d="$4"
+  [[ "$n" =~ $NAME_RE ]] || die "session name: letters, digits, _ . - only"
+  [[ "$ctx" =~ $NAME_RE ]] || die "context group: letters, digits, _ . - only"
+  { [ "$m" = - ] || [[ "$m" =~ $NAME_RE ]]; } || die "machine: a saved machine name, or -"
+  cfg_lock "$META" || return 1
+  [ -f "$META" ] || printf '%s\n\n' "$META_HEADER" > "$META"
+  awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$META" > "$META.tmp.$$"
+  printf '%-14s| %-10s| %-8s| %s\n' "$n" "$ctx" "$m" "$d" >> "$META.tmp.$$"
+  mv "$META.tmp.$$" "$META"
+  cfg_unlock "$META"
+}
+meta_remove() {  # meta_remove <name>: drop a session's row (its context is gone with it)
+  [ -f "$META" ] || return 0
+  rewrite_file "$META" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$1"
 }
 is_local() { [ "$1" = "$(self_name)" ]; }
 
@@ -650,11 +682,12 @@ cmd_tailnet_data() {  # machine-readable, for apps: dns name os online ip saved-
 ask() {  # ask "Question" default  → reply (or default when not interactive)
   local q="$1" d="$2" r; if [ -t 0 ]; then printf '%s%s: ' "$q" "${d:+ [$d]}" >&2; read -r r; fi; echo "${r:-$d}"; }
 cmd_new() {
-  local n="" h="" e="" a="" f="" u=""
+  local n="" h="" e="" a="" f="" u="" ctx=""
   while [ $# -gt 0 ]; do
-    case "$1" in --on|--engine|--account|--folder|--user) [ $# -ge 2 ] || die "new: $1 needs a value";; esac
+    case "$1" in --on|--engine|--account|--folder|--user|--context) [ $# -ge 2 ] || die "new: $1 needs a value";; esac
     case "$1" in
       --on) h="$2"; shift 2;; --engine) e="$2"; shift 2;; --account) a="$2"; shift 2;; --folder) f="$2"; shift 2;; --user) u="$2"; shift 2;;
+      --context) ctx="$2"; shift 2;;
       *) n="$1"; shift;; esac
   done
   echo "$(c 1)New session$(c 0) — a new tab running on one of your machines"
@@ -676,10 +709,12 @@ cmd_new() {
   [[ "$n" =~ ^[A-Za-z0-9_-]+$ ]] || die "tab name: letters, digits, - and _ only"
   [ "$n" = coordinator ] && die "'coordinator' is reserved for the shared coordinator — pick another name"
   [[ "$f" =~ $FOLDER_RE ]] || die "folder: letters, digits, spaces and _ . / ~ - only"
+  [ -z "$ctx" ] || [[ "$ctx" =~ $NAME_RE ]] || die "context group: letters, digits, _ . - only"
   { [ "$a" = - ] || [[ "$a" =~ $ACCOUNT_RE ]]; } || die "account: letters, digits, _ . - only, starting with a letter, digit or _"
   sfield "$n" 1 >/dev/null 2>&1 && die "a session called '$n' already exists"
   local line; line="$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$h" "$e" "$a" "$f")"
   append_file "$SESSIONS" "$line" || die "couldn't write $SESSIONS"
+  [ -n "$ctx" ] && meta_set "$n" "$ctx" - -
   sync_session add "$n" "$line"
   [ -n "${GWM_NO_TAB:-}" ] || open_tab "$n"
   echo "$(c 32)✓$(c 0) Added '$n' ($e on $h$([ "$e" = claude ] && echo ", account $a"))."
@@ -706,6 +741,7 @@ cmd_close() {
   else save_record "$h" "$n" claude default "~"; fi
   run_script "$h" "$(archive_cmd "$n"); tmux kill-session -t '=$PFX$n' 2>/dev/null" || true
   rewrite_file "$SESSIONS" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' -F'|' -v n="$n"
+  if meta_rows | grep -q "^$n	"; then meta_remove "$n"; sync_file_row sessions.meta remove "$n"; fi
   sync_session remove "$n"
   close_tab "$n"
   echo "$(c 32)✓$(c 0) Closed '$n' on $h."
@@ -948,6 +984,9 @@ rm -f \$t"
 HOSTS_HEADER='# go-with-me machines:  name | ssh target | role      (add more with: gwm add)
 #   ssh target: user@address — a Tailscale name works from anywhere; a .local name works on the same Wi-Fi.
 #   Lima VMs look like vm:<machine>/<vm-name> (gwm vm create adds them).'
+META_HEADER='# go-with-me session metadata (optional; sessions.conf stays 5 columns):  name | context | machine | extra_dirs
+#   context: shared-context group (default: main)   machine: default target for commands ("-" = the session host)
+#   extra_dirs: comma-separated extra trusted folders ("-" = none)'
 SESSIONS_HEADER='# go-with-me sessions (tabs):  name | machine | engine | account | folder
 #   engine: claude | opencode | shell     account: default, or any label (gwm login <label> --on <machine>)
 #   gwm new / gwm close edit this file for you.'
@@ -974,6 +1013,7 @@ cmd_init() {
   mkdir -p "$CFG/accounts"
   [ -f "$HOSTS" ]    || printf '%s\n\n' "$HOSTS_HEADER" > "$HOSTS"
   [ -f "$SESSIONS" ] || printf '%s\n\n' "$SESSIONS_HEADER" > "$SESSIONS"
+  [ -f "$META" ]     || printf '%s\n\n' "$META_HEADER" > "$META"
   echo "$n" > "$SELF_FILE"
   if ! hfield "$n" 1 >/dev/null 2>&1; then
     local ram; ram="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))"
@@ -1516,17 +1556,18 @@ cmd_add() {
   if [ -n "$yes" ] || [ "$(ask "Install go-with-me on '$n' too, so you can open the hub from there? (y/n)" y)" = y ]; then
     run_script_target "$t" '[ -e ~/go-with-me ] && [ ! -f ~/go-with-me/go-with-me ] && echo NOT_GWM' | grep -q NOT_GWM &&
       die "~/go-with-me on '$n' exists but isn't go-with-me — not overwriting it"
-    run_script_target "$t" 'for f in hosts.conf sessions.conf self coordinator; do [ -f ~/.config/go-with-me/$f ] && cp ~/.config/go-with-me/$f ~/.config/go-with-me/$f.bak; done; true' >/dev/null 2>&1
+    run_script_target "$t" 'for f in hosts.conf sessions.conf sessions.meta self coordinator; do [ -f ~/.config/go-with-me/$f ] && cp ~/.config/go-with-me/$f ~/.config/go-with-me/$f.bak; done; true' >/dev/null 2>&1
     rsync -a --delete --exclude .DS_Store --exclude .git -e "ssh -o BatchMode=yes -o LogLevel=ERROR" "$DIR/" "$t:go-with-me/" &&
     run_script_target "$t" "mkdir -p ~/.config/go-with-me/accounts" &&
-    scp -q -o BatchMode=yes "$HOSTS" "$SESSIONS" "$t:.config/go-with-me/" &&
+    local -a cfgfiles=("$HOSTS" "$SESSIONS"); [ -f "$META" ] && cfgfiles+=("$META")
+    scp -q -o BatchMode=yes "${cfgfiles[@]}" "$t:.config/go-with-me/" &&
     run_script_target "$t" "~/go-with-me/install.sh >/dev/null && echo $n > ~/.config/go-with-me/self && echo ok" | grep -q ok &&
       echo "$(c 32)✓$(c 0) go-with-me installed on '$n' (run gwm there)" || echo "$(c 33)•$(c 0) couldn't install go-with-me there — see docs/SETUP.md"
     # keep every other machine's copy of the config in sync
     while IFS=$'\t' read -r h ht _; do
       [ "$h" = "$me" ] || [ "$h" = "$n" ] && continue; case "$ht" in vm:*) continue;; esac
-      run_script "$h" 'for f in hosts.conf sessions.conf; do [ -f ~/.config/go-with-me/$f ] && cp ~/.config/go-with-me/$f ~/.config/go-with-me/$f.bak; done; true' >/dev/null 2>&1
-      scp -q -o BatchMode=yes -o ConnectTimeout=4 "$HOSTS" "$SESSIONS" "$ht:.config/go-with-me/" 2>/dev/null
+      run_script "$h" 'for f in hosts.conf sessions.conf sessions.meta; do [ -f ~/.config/go-with-me/$f ] && cp ~/.config/go-with-me/$f ~/.config/go-with-me/$f.bak; done; true' >/dev/null 2>&1
+      scp -q -o BatchMode=yes -o ConnectTimeout=4 "${cfgfiles[@]}" "$ht:.config/go-with-me/" 2>/dev/null
     done < <(hosts)
   fi
 
@@ -1552,7 +1593,7 @@ cmd_sync_line() {  # cmd_sync_line <session>: its own line from sessions.conf (e
   awk -F'|' -v n="$1" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v==n{print; exit}' "$SESSIONS"
 }
 cmd_sync() { local h="$1"; need_host "$h"
-  for f in hosts.conf sessions.conf; do
+  for f in hosts.conf sessions.conf sessions.meta; do
     cfg_lock "$CFG/$f" || continue
     if run_script "$h" "cat ~/.config/go-with-me/$f" > "$CFG/$f.tmp.$$"; then mv "$CFG/$f.tmp.$$" "$CFG/$f"; else rm -f "$CFG/$f.tmp.$$"; fi
     cfg_unlock "$CFG/$f"
@@ -1601,9 +1642,11 @@ case "${1:-open}" in
   keys) shift; cmd_keys "$@" ;;
   web) shift; cmd_web "$@" ;;
   init) cmd_init "${2:-}" ;;  add) shift; cmd_add "$@" ;;  remove) [ $# -ge 2 ] || die "usage: gwm remove <machine>"; cmd_remove "$2" ;;  sync) [ $# -ge 2 ] || die "usage: gwm sync <host> | gwm sync --push"
-        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(cmd_sync_line "$n")"; done < <(sessions); echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
+        if [ "$2" = --push ]; then sessions >/dev/null; while IFS=$'\t' read -r n _; do sync_session add "$n" "$(cmd_sync_line "$n")"; done < <(sessions)
+          meta_rows | while IFS=$'\t' read -r n ctx m d; do sync_file_row sessions.meta update "$n" "$(printf '%-14s| %-10s| %-8s| %s' "$n" "$ctx" "$m" "$d")"; done
+          echo "$(c 32)✓$(c 0) sent any missing sessions to every machine"
         else cmd_sync "$2"; fi ;;
-  edit) ${EDITOR:-nano} "$HOSTS" "$SESSIONS" ;;
+  edit) ${EDITOR:-nano} "$HOSTS" "$SESSIONS" "$META" ;;
   -h|--help|help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$ME" ;;
   *) die "unknown command '$1' (gwm help)" ;;
 esac

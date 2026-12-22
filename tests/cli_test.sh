@@ -397,6 +397,42 @@ test_config_writes_wait_for_the_lock() {
   teardown
 }
 
+test_session_metadata_sidecar() {
+  setup
+  gwm new meta-sess --on me --engine claude --account default --folder "~" --context proj >/dev/null 2>&1
+  if [ -f "$TD/sessions.meta" ] && grep -q '^meta-sess[[:space:]]*|[[:space:]]*proj[[:space:]]*|' "$TD/sessions.meta"; then
+    pass "new --context writes the sidecar metadata"
+  else
+    fail "no context row in sessions.meta: [$(tr '\n' ';' < "$TD/sessions.meta" 2>/dev/null)]"
+  fi
+  if [ "$(awk -F'|' '/^meta-sess/{print NF}' "$TD/sessions.conf")" = 5 ]; then pass "sessions.conf stays at five columns"; else fail "sessions.conf gained columns"; fi
+  gwm close meta-sess --yes >/dev/null 2>&1
+  if ! grep -q '^meta-sess' "$TD/sessions.meta" 2>/dev/null; then pass "close removes the session's metadata"; else fail "metadata survived close"; fi
+  teardown
+}
+
+test_meta_syncs_with_update_to_other_machines() {
+  local td home; td="$(mktemp -d)"; home="$td/home"
+  mkdir -p "$home/.config/go-with-me" "$td/cfg"
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
+  printf 's1 | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
+  printf 's1 | proj | - | -\n' > "$td/cfg/sessions.meta"
+  echo me > "$td/cfg/self"
+  printf 's1 | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
+  printf 's1 | old | - | -\nkeep | main | - | -\n' > "$home/.config/go-with-me/sessions.meta"
+  ssh() { exec "$SHELL" -l -s; }
+  export -f ssh
+  HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push >/dev/null 2>&1
+  unset -f ssh
+  local remote="$home/.config/go-with-me/sessions.meta"
+  if grep -q '^s1[[:space:]]*|[[:space:]]*proj' "$remote" && [ "$(grep -c '^s1' "$remote")" = 1 ] && grep -q '^keep' "$remote"; then
+    pass "sync --push updates a machine's metadata row without duplicating it"
+  else
+    fail "metadata sync: [$(tr '\n' ';' < "$remote" 2>/dev/null)]"
+  fi
+  rm -rf "$td"
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd
