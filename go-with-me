@@ -600,12 +600,15 @@ cmd_resume() {  # gwm resume <name>: bring back a closed session, reopening its 
   sfield "$n" 1 >/dev/null 2>&1 && die "'$n' is already a saved session — open it with: gwm open $n"
   local rec; rec="$(archive_records | awk -F'\t' -v n="$n" '$1==n' | sort -t$'\t' -k7 | tail -1)"
   [ -n "$rec" ] || die "no closed session called '$n' (see: gwm archive)"
-  local h e a f sid; IFS=$'\037' read -r _ h e a f _ _ sid _ <<<"$(tr '\t' '\037' <<<"$rec")"
+  local h e a f sid rctx rmach rdirs; IFS=$'\037' read -r _ h e a f _ _ sid _ rctx rmach rdirs <<<"$(tr '\t' '\037' <<<"$rec")"
   need_host "$h"
   # A conversation id must not start with "-": `claude --resume <id>` would parse it as a flag
   # (e.g. --dangerously-skip-permissions) instead of a session id.
   if [ -n "$sid" ]; then [[ "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die "bad conversation id in the archive record"; fi
   GWM_NO_TAB=1 cmd_new "$n" --on "$h" --engine "$e" --account "${a:-default}" --folder "${f:-~}" </dev/null >/dev/null || exit 1
+  if [ -n "$rctx" ] && { [ "$rctx" != main ] || [ "$rmach" != - ] || [ "$rdirs" != - ]; }; then
+    meta_set "$n" "$rctx" "${rmach:--}" "${rdirs:--}"
+  fi
   if [ "$e" = claude ] && [ -n "$sid" ]; then start_detached "$n" "claude --resume $sid" || die "couldn't start '$n' on $h"
   else start_detached "$n" "true" || die "couldn't start '$n' on $h"; fi
   open_tab "$n" || true
@@ -781,14 +784,16 @@ cmd_history() {  # gwm history <session>|--all [lines]: the session's Claude con
 archive_cmd() { echo "mkdir -p ~/.config/go-with-me/archive && tmux capture-pane -p -J -S - -E - -t '=$PFX$1:' > ~/.config/go-with-me/archive/$1-\$(date +%Y%m%d-%H%M%S).txt 2>/dev/null && echo \"saved its screen to ~/.config/go-with-me/archive/\" ||  true"; }
 # save_record <host> <name> <engine> <account> <folder>: remember which conversation a session had, so it can be resumed
 save_record() {
-  local h="$1" n="$2" e="$3" a="$4" f="$5" info rec
+  local h="$1" n="$2" e="$3" a="$4" f="$5" info rec mctx mmach mdirs
   info=""
   [ "$e" = claude ] && info="$(history_run "$h" "$n" -1 "$f" "$(acct_dir "$a")" 2>/dev/null | tail -1)"
   [ -n "$info" ] || info='{}'
+  IFS=$'\t' read -r mctx mmach mdirs <<<"$(meta_fields "$n")"   # so resume brings the session back as it was
   rec="$(INFO="$info" python3 -c 'import json,os,sys,time
-i = json.loads(os.environ["INFO"] or "{}"); n,h,e,a,f = sys.argv[1:6]
+i = json.loads(os.environ["INFO"] or "{}"); n,h,e,a,f,c,m,d = sys.argv[1:9]
 print(json.dumps({"name": n, "host": h, "engine": e, "account": a, "folder": f, "closed": time.strftime("%Y-%m-%d %H:%M"),
-  "title": i.get("title",""), "session_id": i.get("session_id",""), "transcript": i.get("transcript","")}))' "$n" "$h" "$e" "$a" "$f")"
+  "title": i.get("title",""), "session_id": i.get("session_id",""), "transcript": i.get("transcript",""),
+  "context": c, "default_machine": m, "extra_dirs": d}))' "$n" "$h" "$e" "$a" "$f" "$mctx" "$mmach" "$mdirs")"
   run_script "$h" "mkdir -p ~/.config/go-with-me/archive && printf %s $(b64 "$rec") | base64 -d > ~/.config/go-with-me/archive/$n-\$(date +%Y%m%d-%H%M%S).json" >/dev/null 2>&1
   [ -n "$(sed -n 's/.*"session_id": "\([^"]*\)".*/\1/p' <<<"$rec")" ] && echo "saved its Claude conversation for later — resume with: gwm resume $n"
 }
@@ -802,7 +807,7 @@ for l in sys.stdin:
     if not l: continue
     try: r=json.loads(l)
     except ValueError: continue
-    print("\t".join(str(r.get(k,"")).replace("\t"," ") for k in ("name","host","engine","account","folder","title","closed","session_id","transcript")))'
+    print("\t".join(str(r.get(k,"")).replace("\t"," ") for k in ("name","host","engine","account","folder","title","closed","session_id","transcript","context","default_machine","extra_dirs")))'
 }
 cmd_archive() {
   local recs; recs="$(archive_records)"

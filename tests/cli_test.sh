@@ -433,6 +433,23 @@ test_meta_syncs_with_update_to_other_machines() {
   rm -rf "$td"
 }
 
+test_archive_keeps_context_metadata() {
+  setup
+  gwm new arch-sess --on me --engine claude --account default --folder "~" --context proj >/dev/null 2>&1
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm close arch-sess --yes >/dev/null 2>&1
+  unset -f tmux
+  local rec; rec="$(cat "$TD/home/.config/go-with-me/archive"/arch-sess-*.json 2>/dev/null)"
+  if grep -q '"context": "proj"' <<<"$rec"; then pass "archive records keep the context group"; else fail "archive record: $rec"; fi
+  tmux() { [ "$1" = has-session ] && echo GWM_UP; return 0; }
+  export -f tmux
+  gwm resume arch-sess >/dev/null 2>&1
+  unset -f tmux
+  if grep -q '^arch-sess[[:space:]]*|[[:space:]]*proj' "$TD/sessions.meta"; then pass "resume restores the context group"; else fail "resume metadata: [$(tr '\n' ';' < "$TD/sessions.meta")]"; fi
+  teardown
+}
+
 test_demo_refuses_commands_that_touch_real_machines() {
   local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local out rc cmd
