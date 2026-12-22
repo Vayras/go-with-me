@@ -62,6 +62,17 @@ test_model_commands_reject_injected_names() {
   teardown
 }
 
+test_vm_create_rejects_bad_numeric_flags() {
+  setup
+  local marker="$TD/PWNED_VM" out rc
+  expect_refused "vm create rejects an injected --cpus" "$marker" vm create box --cpus "4; touch '$marker'"
+  expect_refused "vm create rejects an injected --memory" "$marker" vm create box --memory "8; touch '$marker'"
+  expect_refused "vm create rejects a zero --disk" "$marker" vm create box --disk 0
+  out="$(gwm vm create box --cpus 2>&1)"; rc=$?
+  case "$rc:$out" in *"vm create: --cpus needs a number"*) pass "vm create reports a missing flag value" ;; *) fail "vm create missing value (rc=$rc, out=$out)" ;; esac
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

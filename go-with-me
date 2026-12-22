@@ -757,6 +757,19 @@ cmd_vm() {
   local sub="${1:-list}"; shift || true; parse_on "$@"; local name="${ARGS[0]:-}" yes=""
   for x in "${ARGS[@]:-}"; do [ "$x" = --yes ] && yes=1; done
   [ -z "$name" ] || [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "VM name: letters, digits, - and _ only"
+  local cpus=4 mem=8 disk=60 i=1 opt val
+  if [ "$sub" = create ]; then
+    [ -n "$name" ] || die "usage: gwm vm create <name> [--on host] [--cpus N] [--memory GB] [--disk GB]"
+    while [ $i -lt ${#ARGS[@]} ]; do
+      opt="${ARGS[$i]}"
+      case "$opt" in --cpus|--memory|--disk) ;; *) die "vm create: unknown option '$opt'" ;; esac
+      [ $((i + 1)) -lt ${#ARGS[@]} ] || die "vm create: $opt needs a number"
+      val="${ARGS[$((i + 1))]}"
+      [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "vm create: $opt must be a positive whole number"
+      case "$opt" in --cpus) cpus="$val";; --memory) mem="$val";; --disk) disk="$val";; esac
+      i=$((i + 2))
+    done
+  fi
   has_cmd "$ON" limactl || die "Lima isn't installed on $ON (run there: brew install lima)"
   case "$sub" in
     list)  run_script "$ON" "limactl list" ;;
@@ -771,10 +784,6 @@ cmd_vm() {
         awk -F'|' -v n="$name" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' "$SESSIONS" > "$SESSIONS.new" && mv "$SESSIONS.new" "$SESSIONS"
         echo "Deleted VM $name and removed it from your config."; } ;;
     create)
-      [ -n "$name" ] || die "usage: gwm vm create <name> [--on host] [--cpus N] [--memory GB] [--disk GB]"
-      local cpus=4 mem=8 disk=60 i=1
-      while [ $i -lt ${#ARGS[@]} ]; do case "${ARGS[$i]}" in
-        --cpus) cpus="${ARGS[$((i+1))]}";; --memory) mem="${ARGS[$((i+1))]}";; --disk) disk="${ARGS[$((i+1))]}";; esac; i=$((i+2)); done
       echo "Creating Linux VM '$name' on $ON ($cpus CPUs, ${mem}GB RAM, ${disk}GB disk). First time downloads Ubuntu (~600MB)…"
       run_script "$ON" "limactl create --name=$name --cpus=$cpus --memory=$mem --disk=$disk --tty=false template:default && limactl start $name" || die "VM creation failed"
       echo "Installing tmux, git and Claude Code inside the VM…"
