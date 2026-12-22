@@ -84,20 +84,19 @@ folder, config, live_files = live if live else (fb_folder, fb_config, [])
 if live and not folder:
     folder = sh("tmux", "display", "-p", "-t", f"=gwm-{name}:", "#{pane_current_path}") or fb_folder
 slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(folder))
-project_dir = os.path.join(config, "projects", slug)
+project_dir = os.path.realpath(os.path.join(config, "projects", slug))
 # Only a conversation directly in this project's folder counts: not ~/.claude/history.jsonl, not
 # subagent transcripts (.../subagents/agent-*.jsonl), not .jsonl data files inside a repo.
-live_transcript = next((p for p in live_files if os.path.dirname(p) == project_dir and os.path.isfile(p)), "")
+# Compare real paths: lsof and /proc report the kernel's (symlink-free) path.
+live_transcript = next((p for p in live_files if os.path.realpath(os.path.dirname(p)) == project_dir and os.path.isfile(p)), "")
 files = sorted(glob.glob(os.path.join(project_dir, "*.jsonl")), key=os.path.getmtime, reverse=True)
-if not live_transcript:
+if locate and not live_transcript:
     # No exact match: only accept a conversation that was active while this session existed,
     # never just "the newest one in the folder" (that may belong to another session)
     created = sh("tmux", "display", "-p", "-t", f"=gwm-{name}:", "#{session_created}")
     if created.isdigit():
-        files = [f for f in files if os.path.getmtime(f) >= int(created)]
-        if locate:
-            files = files[:1]
-    elif locate:
+        files = [f for f in files if os.path.getmtime(f) >= int(created)][:1]
+    else:
         files = []
 if explicit and os.path.isfile(explicit):
     files = [explicit]
