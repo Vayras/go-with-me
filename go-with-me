@@ -18,7 +18,7 @@
 #   gwm web stop|status               stop sharing / show what's running and the link
 #   gwm web token [--read-only]       new login token · gwm web tokens · gwm web revoke <name>|--all
 # Sessions
-#   gwm new [name] [--on machine] [--engine e] [--account a] [--folder f]   start a session (asks what's missing)
+#   gwm new [name] [--on machine] [--engine e] [--account a] [--folder f] [--context group]   start a session (asks what's missing)
 #                                     --on can be any machine on your tailnet: if it's new, gwm sets it up first
 #   gwm tailnet                       every machine on your tailnet, and which ones go-with-me already knows
 #   gwm open <session>                open a tab for a session that isn't running/open yet (starts it)
@@ -107,6 +107,8 @@ ADDR_RE='^[A-Za-z0-9][A-Za-z0-9_.:-]*$'
 # An account label is also a directory name under ~/.config/go-with-me/accounts, so unlike a
 # session name it cannot be ".", ".." or "-" (it must start with a letter, digit or _).
 ACCOUNT_RE='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+# Extra trusted folders are a comma-separated list in sessions.meta; no quotes, $ or ; can get through.
+EXTRA_DIRS_RE='^[A-Za-z0-9_./~, -]+$'
 hosts() {    # name target role
   rows "$HOSTS" 3 | while IFS=$'\t' read -r h t r; do
     if [[ "$h" =~ $NAME_RE ]] && [[ "$t" =~ $TARGET_RE ]]; then printf '%s\t%s\t%s\n' "$h" "$t" "$r"
@@ -172,12 +174,18 @@ append_unique() {  # append_unique <file> <name> <line>: append only if no row s
 # bash `read -r n h e a f` puts every remaining field into f.
 meta_rows() {  # name context machine extra_dirs (defaults filled in; invalid rows are skipped)
   [ -f "$META" ] || return 0
-  rows "$META" 4 | while IFS=$'\t' read -r n ctx m d; do
+  # \037, not \t: tab is IFS whitespace, so an empty column would shift the others left.
+  rows "$META" 4 | tr '\t' '\037' | while IFS=$'\037' read -r n ctx m d; do
     [ -n "$ctx" ] || ctx=main; [ -n "$m" ] || m=-; [ -n "$d" ] || d=-
-    if [[ "$n" =~ $NAME_RE ]] && [[ "$ctx" =~ $NAME_RE ]] && { [ "$m" = - ] || [[ "$m" =~ $NAME_RE ]]; }; then
+    if [[ "$n" =~ $NAME_RE ]] && [[ "$ctx" =~ $NAME_RE ]] && { [ "$m" = - ] || [[ "$m" =~ $NAME_RE ]]; } \
+       && { [ "$d" = - ] || [[ "$d" =~ $EXTRA_DIRS_RE ]]; }; then
       printf '%s\t%s\t%s\t%s\n' "$n" "$ctx" "$m" "$d"
     elif [ -z "${GWM_QUIET:-}" ]; then echo "go-with-me: skipping metadata for '$n' in sessions.meta (unsafe characters)" >&2; fi
   done
+}
+meta_save() {  # meta_save <name> <context> <machine> <extra_dirs>: write the row and send it to every machine
+  meta_set "$@" || return 1
+  sync_file_row sessions.meta update "$1" "$(printf '%-14s| %-10s| %-8s| %s' "$1" "$2" "$3" "$4")"
 }
 meta_fields() {  # meta_fields <name> → context<TAB>machine<TAB>extra_dirs (defaults when absent)
   local r; r="$(meta_rows | awk -F'\t' -v n="$1" '$1==n{print $2"\t"$3"\t"$4; exit}')"
@@ -188,12 +196,13 @@ meta_set() {  # meta_set <name> <context> <machine> <extra_dirs>
   [[ "$n" =~ $NAME_RE ]] || die "session name: letters, digits, _ . - only"
   [[ "$ctx" =~ $NAME_RE ]] || die "context group: letters, digits, _ . - only"
   { [ "$m" = - ] || [[ "$m" =~ $NAME_RE ]]; } || die "machine: a saved machine name, or -"
+  { [ "$d" = - ] || [[ "$d" =~ $EXTRA_DIRS_RE ]]; } || die "extra folders: comma-separated paths, or -"
   cfg_lock "$META" || return 1
   [ -f "$META" ] || printf '%s\n\n' "$META_HEADER" > "$META"
-  awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$META" > "$META.tmp.$$"
-  printf '%-14s| %-10s| %-8s| %s\n' "$n" "$ctx" "$m" "$d" >> "$META.tmp.$$"
-  mv "$META.tmp.$$" "$META"
-  cfg_unlock "$META"
+  local tmp="$META.tmp.$$" rc=0
+  { awk -F'|' -v n="$n" '{v=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v)} v!=n' "$META" &&
+    printf '%-14s| %-10s| %-8s| %s\n' "$n" "$ctx" "$m" "$d"; } > "$tmp" && mv "$tmp" "$META" || rc=$?
+  rm -f "$tmp"; cfg_unlock "$META"; return $rc
 }
 meta_remove() {  # meta_remove <name>: drop a session's row (its context is gone with it)
   [ -f "$META" ] || return 0
@@ -731,7 +740,7 @@ cmd_new() {
   local line; line="$(printf '%-14s| %-8s| %-9s| %-8s| %s' "$n" "$h" "$e" "$a" "$f")"
   append_unique "$SESSIONS" "$n" "$line"
   case $? in 0) ;; 2) die "a session called '$n' already exists";; *) die "couldn't write $SESSIONS";; esac
-  [ -n "$ctx" ] && { meta_set "$n" "$ctx" - - || die "couldn't write $META"; }
+  [ -n "$ctx" ] && { meta_save "$n" "$ctx" - - || die "couldn't write $META"; }
   sync_session add "$n" "$line"
   [ -n "${GWM_NO_TAB:-}" ] || open_tab "$n"
   echo "$(c 32)✓$(c 0) Added '$n' ($e on $h$([ "$e" = claude ] && echo ", account $a"))."
@@ -913,7 +922,10 @@ cmd_vm() {
       fi
       run_script "$ON" "limactl delete --force $name" && {
         local sn
-        while IFS=$'\t' read -r sn _; do [ -n "$sn" ] && sync_session remove "$sn"; done < <(sessions | awk -F'\t' -v n="$name" '$2==n')
+        while IFS=$'\t' read -r sn _; do
+          [ -n "$sn" ] || continue
+          meta_remove "$sn"; sync_file_row sessions.meta remove "$sn"; sync_session remove "$sn"
+        done < <(sessions | awk -F'\t' -v n="$name" '$2==n')
         rewrite_file "$HOSTS" '{v=$1; t=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",v); gsub(/^[[:space:]]+|[[:space:]]+$/,"",t)} !(v==n && t ~ /^vm:/)' -F'|' -v n="$name" || die "couldn't update $HOSTS"
         rewrite_file "$SESSIONS" '{h=$2; gsub(/^[[:space:]]+|[[:space:]]+$/,"",h)} h!=n' -F'|' -v n="$name" || die "couldn't update $SESSIONS"
         sync_host remove "$name"
@@ -1628,7 +1640,7 @@ cmd_sync() { local h="$1"; need_host "$h"; local f ok=1
   echo "Copied hosts + sessions config from $h."; }
 
 # check the config once per command (warnings), then read it quietly everywhere else
-if [ -z "${GWM_QUIET:-}" ] && [ -f "$HOSTS" ] && [ -f "$SESSIONS" ]; then hosts >/dev/null; sessions >/dev/null; fi
+if [ -z "${GWM_QUIET:-}" ] && [ -f "$HOSTS" ] && [ -f "$SESSIONS" ]; then hosts >/dev/null; sessions >/dev/null; [ -f "$META" ] && meta_rows >/dev/null; fi
 export GWM_QUIET=1
 case "${1:-open}" in
   open) if [ $# -ge 2 ]; then cmd_open_session "$2"; else cmd_open; fi ;;  board) cmd_board ;;  status) print_table ;;

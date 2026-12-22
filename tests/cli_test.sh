@@ -408,7 +408,10 @@ test_session_metadata_sidecar() {
     fail "no context row in sessions.meta: [$(tr '\n' ';' < "$TD/sessions.meta" 2>/dev/null)]"
   fi
   if [ "$(awk -F'|' '/^meta-sess/{print NF}' "$TD/sessions.conf")" = 5 ]; then pass "sessions.conf stays at five columns"; else fail "sessions.conf gained columns"; fi
+  tmux() { return 0; }   # never touch the real tmux server
+  export -f tmux
   gwm close meta-sess --yes >/dev/null 2>&1
+  unset -f tmux
   if ! grep -q '^meta-sess' "$TD/sessions.meta" 2>/dev/null; then pass "close removes the session's metadata"; else fail "metadata survived close"; fi
   teardown
 }
@@ -418,16 +421,24 @@ test_meta_syncs_with_update_to_other_machines() {
   mkdir -p "$home/.config/go-with-me" "$td/cfg"
   printf 'me   | me@127.0.0.1 | this machine\nbox  | me@box | test remote\n' > "$td/cfg/hosts.conf"
   printf 's1 | me | claude | default | ~\n' > "$td/cfg/sessions.conf"
-  printf 's1 | proj | - | -\n' > "$td/cfg/sessions.meta"
+  printf 's1 | proj | - | -\ns2 | | studio | ~/work\n' > "$td/cfg/sessions.meta"   # s2: empty context column
   echo me > "$td/cfg/self"
   printf 's1 | me | claude | default | ~\n' > "$home/.config/go-with-me/sessions.conf"
-  printf 's1 | old | - | -\nkeep | main | - | -\n' > "$home/.config/go-with-me/sessions.meta"
   ssh() { exec "$SHELL" -l -s; }
   export -f ssh
+  local remote="$home/.config/go-with-me/sessions.meta"
+  # A machine set up before this feature has no sessions.meta: the push must create it.
+  HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push >/dev/null 2>&1
+  if grep -q '^s1[[:space:]]*|[[:space:]]*proj' "$remote" 2>/dev/null; then pass "sync --push creates sessions.meta on a machine that lacks it"
+  else fail "sessions.meta not created: [$(tr '\n' ';' < "$remote" 2>/dev/null)]"; fi
+  if grep -q '^s2[[:space:]]*|[[:space:]]*main[[:space:]]*|[[:space:]]*studio[[:space:]]*|[[:space:]]*~/work' "$remote"; then pass "an empty metadata column keeps the later columns in place"
+  else fail "metadata columns shifted: [$(grep '^s2' "$remote")]"; fi
+  # A later change updates the row in place and keeps unrelated rows.
+  printf 's1 | proj2 | - | -\n' > "$td/cfg/sessions.meta"
+  printf 'keep | main | - | -\n' >> "$remote"
   HOME="$home" GWM_CONFIG="$td/cfg" GWM_QUIET=1 SHELL=/bin/bash "$BIN" sync --push >/dev/null 2>&1
   unset -f ssh
-  local remote="$home/.config/go-with-me/sessions.meta"
-  if grep -q '^s1[[:space:]]*|[[:space:]]*proj' "$remote" && [ "$(grep -c '^s1' "$remote")" = 1 ] && grep -q '^keep' "$remote"; then
+  if grep -q '^s1[[:space:]]*|[[:space:]]*proj2' "$remote" && [ "$(grep -c '^s1' "$remote")" = 1 ] && grep -q '^keep' "$remote"; then
     pass "sync --push updates a machine's metadata row without duplicating it"
   else
     fail "metadata sync: [$(tr '\n' ';' < "$remote" 2>/dev/null)]"
@@ -524,7 +535,7 @@ test_missing_flag_values_report_clear_errors() {
     out="$(gwm spawn site --on me "$flag" 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ] && [[ "$out" == *"spawn: $flag needs a value"* ]]; then pass "spawn $flag without a value gives a clear error"; else fail "spawn $flag missing value (rc=$rc, out=$out)"; fi
   done
-  for flag in --on --engine --account --folder --user; do
+  for flag in --on --engine --account --folder --user --context; do
     out="$(gwm new site "$flag" 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ] && [[ "$out" == *"new: $flag needs a value"* ]]; then pass "new $flag without a value gives a clear error"; else fail "new $flag missing value (rc=$rc, out=$out)"; fi
   done
