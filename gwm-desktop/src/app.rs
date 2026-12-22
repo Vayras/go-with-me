@@ -462,6 +462,51 @@ impl App {
     }
 
     /// Create a session optimistically: its row and tab appear now; gwm does the work in the background.
+    #[cfg(test)]
+    fn test_app_with_pending(tx: Sender<Msg>, rx: Receiver<Msg>, handle: gwm::JobHandle) -> Self {
+        let mut job_handles = HashMap::new();
+        job_handles.insert(1, handle);
+        Self {
+            state: State::default(),
+            peers: Vec::new(),
+            browser: false,
+            browser_pending: None,
+            tx,
+            rx,
+            tabs: vec![Tab { key: "half".into(), term: None, error: None, pending: Some(1) }],
+            active: 0,
+            sidebar: true,
+            collapsed: HashSet::new(),
+            palette: None,
+            dialog: None,
+            confirm_end: None,
+            ending: HashSet::new(),
+            pending: vec![Pending {
+                form: NewSession {
+                    machine: "me".into(),
+                    engine: "claude".into(),
+                    account: "default".into(),
+                    folder: "~".into(),
+                    name: "half".into(),
+                    name_edited: false,
+                    user: String::new(),
+                    more: false,
+                },
+                job: 1,
+                failed: false,
+            }],
+            jobs: HashMap::new(),
+            job_handles,
+            next_job: 2,
+            toasts: Vec::new(),
+            font_size: 13.0,
+            screenshot: None,
+            screenshot_done: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            actions: vec![Action::Close(0)],
+        }
+    }
+
     fn create_session(&mut self, ctx: &egui::Context, d: NewSession) {
         let is_peer = self.peers.iter().any(|p| p.dns == d.machine && p.saved_as.is_empty());
         let name = d.name.trim().to_owned();
@@ -1540,5 +1585,54 @@ fn elide(s: &str, max: usize) -> String {
         String::new()
     } else {
         format!("{}…", s.chars().take(max - 1).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn closing_a_pending_tab_cancels_the_job_and_rolls_back_the_session() {
+        let _env = gwm::TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("gwm-app-close-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = dir.join("started");
+        let closed = dir.join("closed");
+        let script = dir.join("fake-gwm");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  new) touch '{}'; sleep 30;;\n  close) printf '%s' \"$*\" > '{}';;\nesac\n",
+                started.display(),
+                closed.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe { std::env::set_var("GWM", &script) };
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel();
+        let handle = gwm::run_job(1, vec!["new".into(), "half".into()], tx.clone(), ctx.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "fake gwm new never started");
+        let mut app = App::test_app_with_pending(tx, rx, handle);
+        app.run_actions(&ctx);
+        assert!(app.tabs.is_empty(), "closing the tab must remove it");
+        assert!(app.pending.is_empty(), "the optimistic sidebar row must be dropped");
+        assert!(app.job_handles.is_empty(), "the cancelled job handle must be forgotten");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { std::env::remove_var("GWM") };
+        let got = std::fs::read_to_string(&closed).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "close half --yes");
     }
 }

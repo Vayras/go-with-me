@@ -158,7 +158,11 @@ EOF
   local out rc
   out="$(HOME="$home" GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" history old 5 2>&1)"
   rc=$?
-  if [ ! -e "$marker" ]; then pass "closed-session transcript path is not expanded by the remote shell"; else fail "archive transcript path executed a command (rc=$rc)"; fi
+  if [ "$rc" -eq 0 ] && [ ! -e "$marker" ] && [[ "$out" == *"[old] no Claude conversation found"* ]]; then
+    pass "closed-session transcript path is not expanded by the remote shell (history.py ran)"
+  else
+    fail "archive transcript path test (rc=$rc, marker=$([ -e "$marker" ] && echo present || echo absent), out=$out)"
+  fi
   teardown
 }
 
@@ -253,9 +257,9 @@ test_add_rejects_ssh_option_injection() {
   setup
   local out rc
   out="$(gwm add box --via ssh --address 127.0.0.1 --user '-oProxyCommand=echo pwned' 2>&1)"; rc=$?
-  case "$rc:$out" in *"user:"*) pass "add rejects a username that looks like an ssh option" ;; *) fail "add hostile --user (rc=$rc, out=$out)" ;; esac
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"user:"* ]]; then pass "add rejects a username that looks like an ssh option"; else fail "add hostile --user (rc=$rc, out=$out)"; fi
   out="$(gwm add box --via ssh --address '-F/tmp/sshcfg' 2>&1)"; rc=$?
-  case "$rc:$out" in *"address:"*) pass "add rejects an address that looks like an ssh option" ;; *) fail "add hostile --address (rc=$rc, out=$out)" ;; esac
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"address:"* ]]; then pass "add rejects an address that looks like an ssh option"; else fail "add hostile --address (rc=$rc, out=$out)"; fi
   # hosts.conf rows whose target could be parsed by ssh as an option are skipped.
   printf 'me   | me@127.0.0.1 | this machine\nbad1 | -F.sshcfg | x\nbad2 | -oProxyCommand=x@host | x\nbad3 | user@-host | x\nok2  | alice@box.local | x\n' > "$TD/hosts.conf"
   out="$(GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" hosts 2>&1)"
@@ -267,15 +271,53 @@ test_ssh_calls_pass_end_of_options() {
   setup
   export TD
   printf 'me   | me@127.0.0.1 | this machine\nbox  | alice@box.local | test remote\n' > "$TD/hosts.conf"
+  printf 'site | me | claude | default | ~\nrsite | box | claude | default | ~\n' > "$TD/sessions.conf"
+  local after_dash
+  after_dash() { [ -f "$1" ] && [ "$(grep -A1 -x -- '--' "$1" | tail -1)" = "alice@box.local" ]; }
+
+  # run_script (models)
   ssh() { printf '%s\n' "$@" > "$TD/ssh_args"; }
   export -f ssh
   gwm models --on box >/dev/null 2>&1
+  if after_dash "$TD/ssh_args"; then pass "remote run_script ssh calls pass -- before the saved target"
+  else fail "run_script ssh args were: [$(tr '\n' ' ' < "$TD/ssh_args" 2>/dev/null)]"; fi
+
+  # run_tty (login)
+  ssh() { printf '%s\n' "$@" > "$TD/ssh_args_tty"; }
+  export -f ssh
+  gwm login default --on box >/dev/null 2>&1
+  if after_dash "$TD/ssh_args_tty"; then pass "run_tty ssh calls pass -- before the saved target"
+  else fail "run_tty ssh args were: [$(tr '\n' ' ' < "$TD/ssh_args_tty" 2>/dev/null)]"; fi
+
+  # pipe_host (share local file)
+  printf 'hello\n' > "$TD/file.txt"
+  ssh() { printf '%s\n' "$@" > "$TD/ssh_args_pipe"; cat >/dev/null; }
+  export -f ssh
+  gwm share "$TD/file.txt" rsite --no-type >/dev/null 2>&1
+  if after_dash "$TD/ssh_args_pipe"; then pass "pipe_host ssh calls pass -- before the saved target"
+  else fail "pipe_host ssh args were: [$(tr '\n' ' ' < "$TD/ssh_args_pipe" 2>/dev/null)]"; fi
   unset -f ssh
-  # "alice@box.local" must be the argument immediately after "--".
-  if [ -f "$TD/ssh_args" ] && [ "$(grep -A1 -x -- '--' "$TD/ssh_args" | tail -1)" = "alice@box.local" ]; then
-    pass "remote ssh calls pass -- before the saved target"
+  teardown
+}
+
+test_chrome_tunnel_ssh_passes_end_of_options() {
+  setup
+  export TD
+  printf 'me   | me@127.0.0.1 | this machine\nbox  | alice@box.local | test remote\n' > "$TD/hosts.conf"
+  ssh() { printf '%s\n' "$@" > "$TD/ssh_args_tunnel"; }
+  # Report the browser up only once, so _chrome-tunnel runs one ssh attempt and exits.
+  curl() {
+    if [ ! -e "$TD/curl_once" ]; then : > "$TD/curl_once"; printf '"Browser"\n'; return 0; fi
+    return 1
+  }
+  export -f ssh curl
+  gwm _chrome-tunnel box >/dev/null 2>&1
+  unset -f ssh curl
+  local f="$TD/ssh_args_tunnel"
+  if [ -f "$f" ] && [ "$(grep -A1 -x -- '--' "$f" | tail -1)" = "alice@box.local" ]; then
+    pass "chrome tunnel ssh calls pass -- before the saved target"
   else
-    fail "ssh args were: [$(tr '\n' ' ' < "$TD/ssh_args" 2>/dev/null)]"
+    fail "tunnel ssh args were: [$(tr '\n' ' ' < "$f" 2>/dev/null)]"
   fi
   teardown
 }
@@ -289,6 +331,8 @@ test_demo_refuses_commands_that_touch_real_machines() {
   done
   out="$(HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo sessions 2>&1)"; rc=$?
   if [ "$rc" -eq 0 ] && [[ "$out" == *"landing-page"* ]]; then pass "demo sessions still works on the demo data"; else fail "demo sessions (rc=$rc, out=$out)"; fi
+  out="$(HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status 2>&1)"; rc=$?
+  if [ "$rc" -eq 0 ] && [[ "$out" == *"studio"* ]]; then pass "demo status still passes through to the pretend machines"; else fail "demo status (rc=$rc, out=$out)"; fi
   rm -rf "$td"
 }
 
@@ -313,22 +357,22 @@ test_missing_flag_values_report_clear_errors() {
   setup
   local out rc
   out="$(gwm opencode-setup --model 2>&1)"; rc=$?
-  case "$rc:$out" in *"opencode-setup: --model needs a model name"*) pass "opencode-setup --model without a value gives a clear error" ;; *) fail "opencode-setup --model missing value (rc=$rc, out=$out)" ;; esac
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"opencode-setup: --model needs a model name"* ]]; then pass "opencode-setup --model without a value gives a clear error"; else fail "opencode-setup --model missing value (rc=$rc, out=$out)"; fi
   for flag in --on --engine --account --folder --prompt; do
     out="$(gwm spawn site --on me "$flag" 2>&1)"; rc=$?
-    case "$rc:$out" in *"spawn: $flag needs a value"*) pass "spawn $flag without a value gives a clear error" ;; *) fail "spawn $flag missing value (rc=$rc, out=$out)" ;; esac
+    if [ "$rc" -ne 0 ] && [[ "$out" == *"spawn: $flag needs a value"* ]]; then pass "spawn $flag without a value gives a clear error"; else fail "spawn $flag missing value (rc=$rc, out=$out)"; fi
   done
   for flag in --on --engine --account --folder --user; do
     out="$(gwm new site "$flag" 2>&1)"; rc=$?
-    case "$rc:$out" in *"new: $flag needs a value"*) pass "new $flag without a value gives a clear error" ;; *) fail "new $flag missing value (rc=$rc, out=$out)" ;; esac
+    if [ "$rc" -ne 0 ] && [[ "$out" == *"new: $flag needs a value"* ]]; then pass "new $flag without a value gives a clear error"; else fail "new $flag missing value (rc=$rc, out=$out)"; fi
   done
   for flag in --address --user --role --via; do
     out="$(gwm add box "$flag" 2>&1)"; rc=$?
-    case "$rc:$out" in *"add: $flag needs a value"*) pass "add $flag without a value gives a clear error" ;; *) fail "add $flag missing value (rc=$rc, out=$out)" ;; esac
+    if [ "$rc" -ne 0 ] && [[ "$out" == *"add: $flag needs a value"* ]]; then pass "add $flag without a value gives a clear error"; else fail "add $flag missing value (rc=$rc, out=$out)"; fi
   done
   for cmd in _chrome-tunnel _startcmd; do
     out="$(gwm "$cmd" 2>&1)"; rc=$?
-    case "$rc:$out" in *"usage: gwm $cmd"*) pass "$cmd without an argument gives a usage error" ;; *) fail "$cmd missing argument (rc=$rc, out=$out)" ;; esac
+    if [ "$rc" -ne 0 ] && [[ "$out" == *"usage: gwm $cmd"* ]]; then pass "$cmd without an argument gives a usage error"; else fail "$cmd missing argument (rc=$rc, out=$out)"; fi
   done
   teardown
 }
@@ -337,7 +381,7 @@ test_on_flag_without_value_reports_a_clear_error() {
   setup
   local out rc
   out="$(gwm login default --on 2>&1)"; rc=$?
-  case "$rc:$out" in *"--on needs a host name"*) pass "--on without a value gives a clear error" ;; *) fail "--on without a value (rc=$rc, out=$out)" ;; esac
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"--on needs a host name"* ]]; then pass "--on without a value gives a clear error"; else fail "--on without a value (rc=$rc, out=$out)"; fi
   teardown
 }
 

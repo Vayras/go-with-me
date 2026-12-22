@@ -441,6 +441,9 @@ pub fn strip_ansi(s: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -552,6 +555,7 @@ studio|H|23%|31/64G|qwen|-|40%\nstudio|M|qwen:latest|17.2\nstudio|S|work|3|1|✳
     #[test]
     fn cancel_then_rollback_removes_a_half_created_session_after_the_job_is_reaped() {
         use std::os::unix::fs::PermissionsExt;
+        let _env = TEST_ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("gwm-rollback-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
