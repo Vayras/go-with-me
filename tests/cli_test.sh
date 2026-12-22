@@ -381,19 +381,21 @@ test_send_uses_a_unique_tmux_buffer_per_call() {
 test_config_writes_wait_for_the_lock() {
   setup
   local run=("env" "GWM_CONFIG=$TD" "GWM_QUIET=1" "GWM_NO_TAB=1" "SHELL=/bin/bash" "$BIN")
-  mkdir "$TD/sessions.conf.lock"; echo $$ > "$TD/sessions.conf.lock/pid"
-  "${run[@]}" new locked --on me --engine claude --account default --folder "~" >/dev/null 2>&1 &
+  # Hold the same flock a writer takes, from a separate process.
+  ( exec 9>"$TD/sessions.conf.lock"; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; : > "$TD/lock-held"; sleep 2 ) &
+  local holder=$! i=0
+  while [ ! -e "$TD/lock-held" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+  "${run[@]}" new locked --on me --engine shell --account - --folder "~" >/dev/null 2>&1 &
   local pid=$! blocked=0
   sleep 0.6
   grep -q '^locked[[:space:]]*|' "$TD/sessions.conf" || blocked=1
-  rm -rf "$TD/sessions.conf.lock"
-  wait "$pid"
+  wait "$holder"; wait "$pid"
   if [ "$blocked" = 1 ] && grep -q '^locked[[:space:]]*|' "$TD/sessions.conf"; then pass "a config write waits for the lock, then completes"
   else fail "config write did not respect the lock (blocked=$blocked, sessions=[$(tr '\n' ';' < "$TD/sessions.conf")])"; fi
-  # A lock left behind by a dead process is cleared instead of blocking forever.
-  mkdir "$TD/sessions.conf.lock"; touch -t 202001010000 "$TD/sessions.conf.lock"
-  "${run[@]}" new stale --on me --engine claude --account default --folder "~" >/dev/null 2>&1
-  if grep -q '^stale[[:space:]]*|' "$TD/sessions.conf"; then pass "a stale config lock is cleared"; else fail "stale lock blocked the write"; fi
+  # A lock file left behind by a dead writer must not block: flock is released when the process exits.
+  : > "$TD/sessions.conf.lock"
+  "${run[@]}" new left-over --on me --engine shell --account - --folder "~" >/dev/null 2>&1
+  if grep -q '^left-over[[:space:]]*|' "$TD/sessions.conf"; then pass "a leftover lock file doesn't block the next writer"; else fail "leftover lock blocked the write"; fi
   teardown
 }
 
