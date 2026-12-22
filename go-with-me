@@ -756,7 +756,8 @@ new_buffer() { printf 'gwm-%s-%s-%s' "$$" "$(date +%s)" "${RANDOM:-0}"; }  # a t
 cmd_send() { local n="$1" b; shift; need_session "$n"; b="$(new_buffer)"
   # A unique buffer per send: two concurrent `gwm send`s used to race on the fixed name "gwm"
   # and could deliver each other's text to the wrong session.
-  run_script "$(sfield "$n" 2)" "printf %s $(b64 "$*") | base64 -d | tmux load-buffer -b $b - && tmux paste-buffer -d -b $b -t '=$PFX$n:' && sleep 0.3 && tmux send-keys -t '=$PFX$n:' Enter && echo 'sent to $n'"; }
+  # -d deletes the buffer only when the paste succeeds; drop it ourselves when the target is gone.
+  run_script "$(sfield "$n" 2)" "printf %s $(b64 "$*") | base64 -d | tmux load-buffer -b $b - && if tmux paste-buffer -d -b $b -t '=$PFX$n:'; then sleep 0.3; tmux send-keys -t '=$PFX$n:' Enter && echo 'sent to $n'; else tmux delete-buffer -b $b 2>/dev/null; false; fi"; }
 history_run() {  # history_run <host> <name> <lines|-1> <folder> <config-dir> [transcript]
   run_script "$1" "python3 -c \"\$(printf %s $(base64 < "$DIR/history.py" | tr -d '\n') | base64 -d)\" '$2' '$3' $(qfolder "$4") \"$5\" \"\$(printf %s $(b64 "${6:-}") | base64 -d)\""
 }
@@ -1146,7 +1147,7 @@ target_session() {  # target_session [name] → "name<TAB>host<TAB>tmux-session"
 }
 type_into() {  # type_into <host> <tmux-session> <text>: paste text into a session (bracketed paste, no Enter)
   local b; b="$(new_buffer)"
-  run_script "$1" "printf %s $(b64 "$3") | base64 -d | tmux load-buffer -b $b - && tmux paste-buffer -p -d -b $b -t '=$2:' && echo GWM_TYPED" 2>/dev/null | grep -q GWM_TYPED
+  run_script "$1" "printf %s $(b64 "$3") | base64 -d | tmux load-buffer -b $b - && { tmux paste-buffer -p -d -b $b -t '=$2:' && echo GWM_TYPED || tmux delete-buffer -b $b 2>/dev/null; }" 2>/dev/null | grep -q GWM_TYPED
 }
 deliver() {  # deliver <name> <host> <tmux-session> <no-type> <paths on that host…>: type the paths in, or just print them
   local n="$1" h="$2" ts="$3" notype="$4" p text=""; shift 4
