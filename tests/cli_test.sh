@@ -80,6 +80,20 @@ test_spawn_rejects_bad_engine_for_existing_session() {
   teardown
 }
 
+test_discover_lists_tailscale_peers() {
+  setup
+  # discover prepends Homebrew to PATH, so shadow tailscale with an exported bash function.
+  tailscale() { printf '%s\n' '{"Peer":{"a":{"DNSName":"x.ts.net.","OS":"macOS","Online":true},"b":{"DNSName":"y.ts.net.","OS":"linux","Online":false}}}'; }
+  export -f tailscale
+  local out; out="$(GWM_CONFIG="$TD" "$BIN" discover 2>/dev/null)"
+  unset -f tailscale
+  local ok=1
+  grep -q 'x\.ts\.net.*Tailscale · macOS · online' <<<"$out" || ok=0
+  grep -q 'y\.ts\.net.*Tailscale · linux · offline' <<<"$out" || ok=0
+  if [ "$ok" = 1 ]; then pass "discover lists Tailscale peers (online and offline)"; else fail "discover output: $out"; fi
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

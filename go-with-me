@@ -1261,7 +1261,10 @@ import sys, json
 d = json.load(sys.stdin)
 for p in (d.get("Peer") or {}).values():
     name = p.get("DNSName", "").rstrip(".")
-    if name: print(f"{name}\tTailscale · {p.get(\"OS\",\"?\")} · {\"online\" if p.get(\"Online\") else \"offline\"}")' 2>/dev/null
+    if name:
+        os_ = p.get("OS", "?")
+        state = "online" if p.get("Online") else "offline"
+        print(f"{name}\tTailscale · {os_} · {state}")' 2>/dev/null
   local mine; mine="$(scutil --get LocalHostName 2>/dev/null)"
   perl -e 'alarm 3; exec @ARGV' dns-sd -B _ssh._tcp local. 2>/dev/null | awk 'NR>4 && $2=="Add" {$1=$2=$3=$4=$5=$6=""; sub(/^ +/,""); print}' | sort -u |
   while IFS= read -r inst; do
