@@ -1,23 +1,35 @@
 #!/usr/bin/env bash
 # Regression tests for the go-with-me CLI. No network, no SSH and no real config:
-# every test runs against a throwaway GWM_CONFIG where "me" is this machine.
+# every test runs against a throwaway GWM_CONFIG and HOME where "me" is this machine.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${GWM_TEST_BIN:-$ROOT/go-with-me}"   # override to run the suite against another build, e.g. a main checkout
+REAL_HOME="$HOME"; REAL_TMPDIR="${TMPDIR:-/tmp}"
 PASS=0
 FAIL=0
 
 pass() { echo "ok - $1"; PASS=$((PASS + 1)); }
 fail() { echo "not ok - $1"; FAIL=$((FAIL + 1)); }
 
+# Stubs so a test (or the unpatched CLI when running the suite against main) can never drive the
+# real hub, Claude login, Ollama, or the network. Exported bash functions win over Homebrew binaries.
+zellij() { return 0; }
+claude() { return 0; }
+ollama() { return 0; }
+nc()     { return 1; }
+dns-sd() { return 0; }
+export -f zellij claude ollama nc dns-sd
+
 setup() {
   TD="$(mktemp -d)"
+  mkdir -p "$TD/home" "$TD/tmp"
   printf 'me   | me@127.0.0.1 | this machine\n' > "$TD/hosts.conf"
   printf 'site | me | claude | default | ~\n'   > "$TD/sessions.conf"
   echo me > "$TD/self"
+  export HOME="$TD/home" TMPDIR="$TD/tmp"
 }
 
-teardown() { rm -rf "$TD"; }
+teardown() { rm -rf "$TD"; export HOME="$REAL_HOME" TMPDIR="$REAL_TMPDIR"; }
 
 gwm() { GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" "$@" </dev/null; }
 
@@ -281,13 +293,13 @@ test_demo_refuses_commands_that_touch_real_machines() {
 }
 
 test_demo_reuses_and_cleans_its_config_directory() {
-  local td; td="$(mktemp -d)"; mkdir -p "$td/tmp"
+  local td; td="$(mktemp -d)"; mkdir -p "$td/tmp" "$td/home"
   local before after_second after_kill
-  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
+  HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
   before="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
-  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
+  HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo status >/dev/null 2>&1
   after_second="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
-  TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo kill >/dev/null 2>&1
+  HOME="$td/home" TMPDIR="$td/tmp" GWM_QUIET=1 SHELL=/bin/bash "$BIN" demo kill >/dev/null 2>&1
   after_kill="$(find "$td/tmp" -maxdepth 1 -name 'go-with-me-demo.*' | wc -l | tr -d ' ')"
   if [ "$before" -eq 1 ] && [ "$after_second" -eq 1 ] && [ "$after_kill" -eq 0 ]; then
     pass "demo reuses one temp config directory and removes it on demo kill"
