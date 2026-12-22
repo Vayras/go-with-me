@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Regression tests for the go-with-me CLI. No network, no SSH and no real config:
+# every test runs against a throwaway GWM_CONFIG where "me" is this machine.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/go-with-me"
+PASS=0
+FAIL=0
+
+pass() { echo "ok - $1"; PASS=$((PASS + 1)); }
+fail() { echo "not ok - $1"; FAIL=$((FAIL + 1)); }
+
+setup() {
+  TD="$(mktemp -d)"
+  printf 'me   | me@127.0.0.1 | this machine\n' > "$TD/hosts.conf"
+  printf 'site | me | claude | default | ~\n'   > "$TD/sessions.conf"
+  echo me > "$TD/self"
+}
+
+teardown() { rm -rf "$TD"; }
+
+gwm() { GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" "$@" </dev/null; }
+
+# Run a command that must be refused before anything reaches the shell.
+expect_refused() {  # expect_refused <label> <marker> <gwm args...>
+  local label="$1" marker="$2" out rc
+  shift 2
+  out="$(gwm "$@" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$marker" ]; then pass "$label"; else fail "$label (rc=$rc, out=$out)"; fi
+}
+
+test_peek_rejects_injected_line_count() {
+  setup
+  local marker="$TD/PWNED_PEEK"
+  expect_refused "peek rejects an injected line count" "$marker" peek site "1; touch '$marker'; echo 2"
+  teardown
+}
+
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
