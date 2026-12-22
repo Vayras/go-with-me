@@ -32,6 +32,20 @@ def run(*args, timeout=30):
 
 
 # ---------------------------------------------------------------- data
+def to_int(v, default=0):
+    try:
+        return int(str(v).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_data():
     out = run(GWM, "_data", timeout=45)
     hosts, sessions, used, probe, me, coord = [], [], {}, {}, "", ""
@@ -62,7 +76,7 @@ def load_data():
                 d.setdefault("mlist", []).append((p[2].replace(":latest", ""), p[3], p[4] if len(p) > 4 else ""))
 
             elif kind == "S" and len(p) >= 6:
-                d["sessions"][p[2]] = {"idle": int(p[3] or 0), "att": int(p[4] or 0), "title": p[5]}
+                d["sessions"][p[2]] = {"idle": to_int(p[3]), "att": to_int(p[4]), "title": p[5]}
     with lock:
         state.update(self=me, coord=coord, hosts=hosts, sessions=sessions, used=used, probe=probe, ok=bool(hosts))
 
@@ -155,14 +169,14 @@ def sync_tabs():
 def poller():
     n = 0
     while True:
-        load_tabs()
-        if n % 4 == 0:
-            load_data()
-            if is_leader():
-                try:
+        try:
+            load_tabs()
+            if n % 4 == 0:
+                load_data()
+                if is_leader():
                     sync_tabs()
-                except Exception:
-                    pass
+        except Exception:
+            pass                                 # one malformed reply must not kill the poller
         n += 1
         time.sleep(1.5)
 
@@ -197,9 +211,9 @@ def model_rows(mlist):
     """[(label, size)] biggest first; same-named models get their format (e.g. 'gguf') so they can be told apart."""
     names = [m[0] for m in mlist]
     out = []
-    for name, sz, fmt in sorted(mlist, key=lambda m: -float(m[1])):
+    for name, sz, fmt in sorted(mlist, key=lambda m: -to_float(m[1])):
         fmt = {"safetensors": "mlx"}.get(fmt, fmt)
-        out.append((name + (f" ·{fmt}" if names.count(name) > 1 and fmt else ""), float(sz)))
+        out.append((name + (f" ·{fmt}" if names.count(name) > 1 and fmt else ""), to_float(sz)))
     return out
 
 
@@ -296,7 +310,7 @@ def build():
             mlist = hp.get("mlist") or []
             add()
             if mlist:
-                total = sum(float(m[1]) for m in mlist)
+                total = sum(to_float(m[1]) for m in mlist)
                 add([(3, f"models loaded · {len(mlist)}", "dim"), (-1, f"{total:.1f} GB", "dim")])
                 for name, sz in model_rows(mlist):
                     add([(5, name[:22], "normal"), (-1, f"{sz:.1f} GB", "dim")])
