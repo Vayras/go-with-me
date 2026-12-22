@@ -648,7 +648,7 @@ cmd_peek() { local n="$1" k="${2:-40}"; need_session "$n"
 cmd_send() { local n="$1"; shift; need_session "$n"
   run_script "$(sfield "$n" 2)" "printf %s $(b64 "$*") | base64 -d | tmux load-buffer -b gwm - && tmux paste-buffer -d -b gwm -t '=$PFX$n:' && sleep 0.3 && tmux send-keys -t '=$PFX$n:' Enter && echo 'sent to $n'"; }
 history_run() {  # history_run <host> <name> <lines|-1> <folder> <config-dir> [transcript]
-  run_script "$1" "python3 -c \"\$(printf %s $(base64 < "$DIR/history.py" | tr -d '\n') | base64 -d)\" '$2' '$3' $(qfolder "$4") \"$5\" \"${6:-}\""
+  run_script "$1" "python3 -c \"\$(printf %s $(base64 < "$DIR/history.py" | tr -d '\n') | base64 -d)\" '$2' '$3' $(qfolder "$4") \"$5\" \"\$(printf %s $(b64 "${6:-}") | base64 -d)\""
 }
 acct_dir() { if [ -n "${1:-}" ] && [ "$1" != default ] && [ "$1" != - ]; then echo "\$HOME/.config/go-with-me/accounts/$1"; else echo "\$HOME/.claude"; fi; }
 cmd_history() {  # gwm history <session>|--all [lines]: the session's Claude conversation, from the machine it runs on

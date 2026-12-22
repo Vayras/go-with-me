@@ -94,6 +94,20 @@ test_discover_lists_tailscale_peers() {
   teardown
 }
 
+test_history_archive_transcript_is_not_shell_expanded() {
+  setup
+  local marker="$TD/PWNED_ARCHIVE" home="$TD/home"
+  mkdir -p "$home/.config/go-with-me/archive"
+  cat > "$home/.config/go-with-me/archive/old-20260101-000000.json" <<EOF
+{"name":"old","host":"me","engine":"claude","account":"default","folder":"~","title":"t","closed":"2026-01-01 00:00","session_id":"abc","transcript":"\$HOME/\$(touch '$marker')/x"}
+EOF
+  local out rc
+  out="$(HOME="$home" GWM_CONFIG="$TD" GWM_QUIET=1 SHELL=/bin/bash "$BIN" history old 5 2>&1)"
+  rc=$?
+  if [ ! -e "$marker" ]; then pass "closed-session transcript path is not expanded by the remote shell"; else fail "archive transcript path executed a command (rc=$rc)"; fi
+  teardown
+}
+
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do "$t"; done
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
